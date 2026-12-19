@@ -1,0 +1,9 @@
+## Interface: 11507, 11508, 16000, 16001, 16002
+## Title: Auctionator Scout
+## Notes: Exports your recipes, vendor prices and item names so the Auctionator Scout web app can find profitable crafts and flips.
+## Author: you
+## Version: 1.0.0
+## OptionalDeps: Auctionator
+## SavedVariables: AuctionatorScoutDB
+
+AuctionatorScout.lua

@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Auctionator Scout</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">Auctionator <span>Scout</span></div>
+  <div class="status" id="status"></div>
+  <div class="actions">
+    <label class="select-wrap" id="realmWrap" hidden>Realm
+      <select id="realm"></select>
+    </label>
+    <button id="loadBtn" class="btn primary">Load files</button>
+    <button id="demoBtn" class="btn">Demo data</button>
+    <button id="clearBtn" class="btn ghost" hidden>Forget files</button>
+    <input type="file" id="fileInput" accept=".lua,.bak,.txt" multiple hidden>
+  </div>
+</header>
+
+<section id="welcome" class="welcome">
+  <div class="drop" id="drop">
+    <h1>Drop your SavedVariables files here</h1>
+    <p>Everything runs in this browser tab. Nothing is uploaded.</p>
+    <ol>
+      <li><b>Auctionator.lua</b> (required): price history from your full scans.</li>
+      <li><b>AuctionatorScout.lua</b> (recommended): your recipes, vendor prices and item names, written by the companion addon in <code>addon/AuctionatorScout</code>.</li>
+    </ol>
+    <p class="path">On Windows they live in<br><code>C:\Program Files (x86)\World of Warcraft\&lt;game folder&gt;\WTF\Account\&lt;ACCOUNT&gt;\SavedVariables\</code><br>
+      The game writes them when you log out or <code>/reload</code>.</p>
+    <div class="drop-actions">
+      <button class="btn primary" id="loadBtn2">Choose files</button>
+      <button class="btn" id="demoBtn2">Try with demo data</button>
+    </div>
+  </div>
+</section>
+
+<main id="app" hidden>
+  <div id="banner"></div>
+  <nav class="tabs" id="tabs"></nav>
+  <div class="controls" id="controls"></div>
+  <section id="view"></section>
+</main>
+
+<aside id="drawer" class="drawer" hidden>
+  <button class="close" id="drawerClose" aria-label="Close">×</button>
+  <div id="drawerBody"></div>
+</aside>
+<div id="tooltip" class="tooltip" hidden></div>
+
+<script src="js/lua.js"></script>
+<script src="js/cbor.js"></script>
+<script src="js/data.js"></script>
+<script src="js/analysis.js"></script>
+<script src="js/demo.js"></script>
+<script src="js/chart.js"></script>
+<script src="js/ui.js"></script>
+</body>
+</html>

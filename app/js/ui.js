@@ -1,0 +1,559 @@
+(function (WAS) {
+  'use strict';
+  const $ = (id) => document.getElementById(id);
+  const A = WAS.analysis;
+
+  const state = {
+    files: {},           // kind -> {name, bytes}
+    auc: null, scout: null, model: null, isDemo: false,
+    realmKey: localStorage.getItem('was.realm') || null,
+    opts: { ...WAS.defaultOptions, ...JSON.parse(localStorage.getItem('was.opts') || '{}') },
+    tab: 'overview', search: '', sort: {}, showAll: false,
+    cache: {},
+  };
+
+  // ---------- formatting ----------
+  function money(c, opts = {}) {
+    if (c == null || !Number.isFinite(c)) return '<span class="muted">-</span>';
+    const neg = c < 0;
+    c = Math.round(Math.abs(c));
+    const g = Math.floor(c / 10000), s = Math.floor((c % 10000) / 100), cc = c % 100;
+    let h = '';
+    if (g) h += `<span class="g">${g.toLocaleString()}</span>`;
+    if (s || (g && cc && !opts.short)) h += `<span class="s">${s}</span>`;
+    if (!g || !opts.short) if (cc || (!g && !s)) h += `<span class="c">${cc}</span>`;
+    const cls = opts.signed ? (neg ? ' neg' : ' pos') : '';
+    return `<span class="money${cls}">${neg ? '−' : opts.signed ? '+' : ''}${h}</span>`;
+  }
+  const moneyText = (c) => {
+    if (c == null) return '-';
+    c = Math.round(c);
+    const g = Math.floor(Math.abs(c) / 10000), s = Math.floor((Math.abs(c) % 10000) / 100);
+    return (c < 0 ? '−' : '') + (g ? g + 'g ' : '') + (s || !g ? s + 's' : '');
+  };
+  const pct = (v, signed) => v == null || !Number.isFinite(v) ? '<span class="muted">-</span>'
+    : `<span class="${signed ? (v < 0 ? 'neg' : 'pos') : ''}">${signed && v > 0 ? '+' : ''}${Math.round(v * 100)}%</span>`;
+  // A cost that can turn into a profit (negative cost)
+  const costOrProfit = (c) => c != null && c < 0 ? `${money(-c, { signed: true })} <span class="muted small">profit</span>` : money(c);
+  const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  const qty = (v) => v == null ? '<span class="muted">-</span>' : Math.round(v).toLocaleString();
+  function itemName(name, quality) {
+    return `<span class="q${quality ?? 1}">${esc(name)}</span>`;
+  }
+  function presenceBar(p) {
+    return `<span class="bar" style="width:${Math.round(p * 40)}px"></span>${Math.round(p * 100)}%`;
+  }
+  const dateOf = (day) => WAS.dayToDate(day).toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' });
+
+  // ---------- persistence (IndexedDB keeps the last files between visits) ----------
+  function idb() {
+    return new Promise((res, rej) => {
+      const r = indexedDB.open('auctionator-scout', 1);
+      r.onupgradeneeded = () => r.result.createObjectStore('files');
+      r.onsuccess = () => res(r.result);
+      r.onerror = () => rej(r.error);
+    });
+  }
+  async function saveFile(kind, file) {
+    try { const db = await idb(); db.transaction('files', 'readwrite').objectStore('files').put(file, kind); } catch (e) { /* private mode etc. */ }
+  }
+  async function loadSaved() {
+    try {
+      const db = await idb();
+      const store = db.transaction('files').objectStore('files');
+      const get = (k) => new Promise((res) => { const r = store.get(k); r.onsuccess = () => res(r.result); r.onerror = () => res(null); });
+      return { auctionator: await get('auctionator'), scout: await get('scout') };
+    } catch (e) { return {}; }
+  }
+  async function clearSaved() {
+    try { const db = await idb(); db.transaction('files', 'readwrite').objectStore('files').clear(); } catch (e) { /* ignore */ }
+  }
+
+  // ---------- loading ----------
+  function ingest(name, bytes) {
+    const globals = WAS.parseSavedVariables(bytes);
+    if (globals.AUCTIONATOR_PRICE_DATABASE) {
+      state.auc = WAS.loadAuctionator(globals);
+      state.files.auctionator = { name, bytes };
+      return 'auctionator';
+    }
+    if (globals.AuctionatorScoutDB) {
+      state.scout = WAS.loadScout(globals);
+      state.files.scout = { name, bytes };
+      return 'scout';
+    }
+    throw new Error(`${name} is neither Auctionator.lua nor AuctionatorScout.lua.`);
+  }
+
+  async function handleFiles(fileList) {
+    const errors = [];
+    setStatus('<span class="chip">Reading files…</span>');
+    await new Promise((r) => setTimeout(r, 20));
+    for (const f of fileList) {
+      try {
+        const bytes = new Uint8Array(await f.arrayBuffer());
+        const kind = ingest(f.name, bytes);
+        state.isDemo = false;
+        saveFile(kind, { name: f.name, bytes, at: Date.now() });
+      } catch (e) {
+        errors.push(e.message);
+      }
+    }
+    if (errors.length) alert(errors.join('\n\n'));
+    rebuild();
+  }
+
+  function loadDemo() {
+    const d = WAS.demoData();
+    state.auc = WAS.loadAuctionator(d.auctionator);
+    state.scout = WAS.loadScout(d.scout);
+    state.files = { auctionator: { name: 'demo' }, scout: { name: 'demo' } };
+    state.isDemo = true;
+    state.realmKey = 'Demo Realm Alliance';
+    rebuild();
+  }
+
+  function rebuild() {
+    if (!state.auc) { renderShell(); return; }
+    if (state.scout && state.isDemo === false && state.files.scout && !state.files.scout.bytes) state.scout = null;
+    const realms = state.auc.realms;
+    if (!realms.find((r) => r.key === state.realmKey)) {
+      // Prefer the realm your scanned characters play on, else the biggest one
+      const fromScout = state.scout && state.scout.chars.map((c) => c.auctionatorRealm).find((n) => realms.some((r) => r.name === n));
+      const biggest = realms.slice().sort((a, b) => (b.serialized ? b.raw.length : JSON.stringify(Object.keys(b.raw || {})).length) - (a.serialized ? a.raw.length : JSON.stringify(Object.keys(a.raw || {})).length))[0];
+      state.realmKey = (realms.find((r) => r.name === fromScout) || biggest || {}).key || null;
+    }
+    try {
+      state.model = WAS.buildModel(state.auc, state.scout, state.realmKey, state.opts);
+    } catch (e) {
+      alert(e.message);
+      state.model = null;
+    }
+    state.cache = {};
+    renderShell();
+  }
+
+  function compute(name) {
+    if (!state.cache[name]) state.cache[name] = A[name](state.model, state.opts);
+    return state.cache[name];
+  }
+
+  // ---------- tabs ----------
+  const nameCol = { key: 'name', label: 'Item', fmt: (r) => itemName(r.name, r.quality), sort: (r) => r.name };
+  const TABS = [
+    { id: 'overview', label: 'Overview' },
+    {
+      id: 'craft', label: 'Crafting profit', source: 'crafting', needsScout: true,
+      explain: 'Every recipe your characters know, priced against the auction house. <b>Cost</b> uses the cheapest of vendor, AH or crafting the reagent yourself. <b>Sell</b> follows your sell-price setting. Profit is after the AH cut; deposits are not included. <b>Listed</b> is how many scan days the item was on the AH: low means slow or illiquid sales.',
+      filter: (r) => true,
+      defaultSort: ['profit', -1],
+      columns: [
+        nameCol,
+        { key: 'prof', label: 'Profession', fmt: (r) => `${esc(r.prof)}<div class="muted small">${esc(r.chars.join(', '))}</div>` },
+        { key: 'cost', label: 'Cost', num: true, fmt: (r) => r.complete ? money(r.cost) : `<span class="tag warn" title="Some reagents have no price">incomplete</span>` },
+        { key: 'unitSell', label: 'Sell (each)', num: true, fmt: (r) => money(r.unitSell) + (r.made !== 1 ? `<div class="muted small">× ${r.made}</div>` : '') },
+        { key: 'profit', label: 'Profit', num: true, fmt: (r) => r.profit != null ? money(r.profit, { signed: true }) : r.vendorProfit != null && r.unitSell == null ? `<span class="muted small">vendor ${money(r.vendorProfit, { signed: true })}</span>` : '<span class="muted">-</span>' },
+        { key: 'margin', label: 'Margin', num: true, fmt: (r) => pct(r.margin, true) },
+        { key: 'presence', label: 'Listed', num: true, fmt: (r) => presenceBar(r.presence) },
+        { key: 'avgAvail', label: 'Usual supply', num: true, fmt: (r) => qty(r.avgAvail) },
+        { key: 'trend', label: 'Trend', num: true, fmt: (r) => pct(r.trend, true) },
+      ],
+    },
+    {
+      id: 'flips', label: 'Flips', source: 'flips',
+      explain: 'Items whose cheapest listing at the <b>last scan</b> is well below their usual price (median of daily lows). Buy and repost near market. Auctionator only records the cheapest listing, so check in-game how many are at that price before buying. Thin markets with few listing days are filtered out.',
+      defaultSort: ['profit', -1],
+      columns: [
+        nameCol,
+        { key: 'current', label: 'Buy at', num: true, fmt: (r) => money(r.current) },
+        { key: 'market', label: 'Market', num: true, fmt: (r) => money(r.market) },
+        { key: 'discount', label: 'Under market', num: true, fmt: (r) => pct(r.discount) },
+        { key: 'profit', label: 'Profit each', num: true, fmt: (r) => money(r.profit, { signed: true }) },
+        { key: 'roi', label: 'ROI', num: true, fmt: (r) => pct(r.roi, true) },
+        { key: 'presence', label: 'Listed', num: true, fmt: (r) => presenceBar(r.presence) },
+        { key: 'trend', label: 'Trend', num: true, fmt: (r) => pct(r.trend, true) + (r.trend != null && r.trend < -0.15 ? ' <span class="tag warn" title="The price is dropping: the cheap listing may be the new normal">falling</span>' : '') },
+        { key: 'volatility', label: 'Volatility', num: true, fmt: (r) => pct(r.volatility) },
+      ],
+    },
+    {
+      id: 'vendor', label: 'Vendor flips', source: 'vendorFlips', needsScout: true,
+      explain: 'Listed on the AH <b>below what a vendor pays</b> for them. Buy and sell to any merchant for a risk-free profit, with no AH cut. These are usually gone fast.',
+      defaultSort: ['profit', -1],
+      columns: [
+        nameCol,
+        { key: 'current', label: 'AH price', num: true, fmt: (r) => money(r.current) },
+        { key: 'vendor', label: 'Vendor pays', num: true, fmt: (r) => money(r.vendor) },
+        { key: 'profit', label: 'Profit each', num: true, fmt: (r) => money(r.profit, { signed: true }) },
+        { key: 'roi', label: 'ROI', num: true, fmt: (r) => pct(r.roi, true) },
+        { key: 'lastAvail', label: 'Listed qty', num: true, fmt: (r) => qty(r.lastAvail) },
+      ],
+    },
+    {
+      id: 'scarce', label: 'Post now', source: 'scarcity',
+      explain: 'Items that are normally on the AH but had <b>no or very low supply at the last scan</b>. If you have them, or can craft them (marked), post at or above market before competitors restock.',
+      defaultSort: ['market', -1],
+      columns: [
+        nameCol,
+        { key: 'status', label: 'Status', fmt: (r) => `<span class="tag warn">${r.status}</span>${r.craftable ? '<span class="tag good">you can craft</span>' : ''}` },
+        { key: 'market', label: 'Market', num: true, fmt: (r) => money(r.market) },
+        { key: 'now', label: 'Listed now', num: true, fmt: (r) => qty(r.now) },
+        { key: 'usual', label: 'Usually', num: true, fmt: (r) => qty(r.usual) },
+        { key: 'presence', label: 'Listed', num: true, fmt: (r) => presenceBar(r.presence) },
+        { key: 'lastSeenDay', label: 'Last seen', num: true, fmt: (r) => r.lastSeenDay != null ? dateOf(r.lastSeenDay) : '-' },
+      ],
+    },
+    {
+      id: 'trends', label: 'Trends', source: 'trends',
+      explain: 'Prices of the last 3 scan days compared with the rest of the window (at least 20% change). Rising items are worth crafting or holding. For falling ones, sell what you have, or buy in if you expect a rebound.',
+      defaultSort: ['trend', -1],
+      columns: [
+        nameCol,
+        { key: 'trend', label: 'Change', num: true, fmt: (r) => pct(r.trend, true) },
+        { key: 'market', label: 'Market', num: true, fmt: (r) => money(r.market) },
+        { key: 'current', label: 'Now', num: true, fmt: (r) => money(r.current) },
+        { key: 'avgAvail', label: 'Usual supply', num: true, fmt: (r) => qty(r.avgAvail) },
+        { key: 'presence', label: 'Listed', num: true, fmt: (r) => presenceBar(r.presence) },
+      ],
+    },
+    {
+      id: 'skill', label: 'Skill-ups', source: 'skillUps', needsScout: true,
+      explain: 'The cheapest way to level each profession with recipes you know. <b>Net cost</b> is materials minus what the result sells for (AH or vendor). <b>Per point</b> divides by an <i>approximate</i> skill-up chance: orange 100%, yellow ~60%, green ~25%.',
+      defaultSort: ['perPoint', 1],
+      columns: [
+        { key: 'name', label: 'Recipe', fmt: (r) => `<span class="diff-${r.difficulty}">${esc(r.name)}</span>` },
+        { key: 'prof', label: 'Profession', fmt: (r) => `${esc(r.prof)} <span class="muted small">${r.rank}/${r.max} · ${esc(r.char)}</span>` },
+        { key: 'cost', label: 'Materials', num: true, fmt: (r) => money(r.cost) },
+        { key: 'resale', label: 'Resale', num: true, fmt: (r) => r.resale ? money(r.resale) + ` <span class="muted small">${r.resaleHow}</span>` : '<span class="muted">-</span>' },
+        { key: 'net', label: 'Net cost', num: true, fmt: (r) => costOrProfit(r.net) },
+        { key: 'perPoint', label: 'Per point', num: true, fmt: (r) => costOrProfit(r.perPoint) },
+      ],
+    },
+    {
+      id: 'enchant', label: 'Enchant costs', source: 'services', needsScout: true,
+      explain: 'Recipes that do not produce an item, mostly enchants. This is the material cost to quote when selling enchants in trade chat: charge materials plus a tip.',
+      defaultSort: ['cost', -1],
+      columns: [
+        { key: 'name', label: 'Enchant', fmt: (r) => esc(r.name) },
+        { key: 'prof', label: 'Profession', fmt: (r) => `${esc(r.prof)} <span class="muted small">${esc(r.chars.join(', '))}</span>` },
+        { key: 'reagents', label: 'Materials', fmt: (r) => r.lines.map((l) => `${l.count}× ${esc(l.name || state.model.name(l.id))}`).join(', '), sort: (r) => r.lines.length },
+        { key: 'cost', label: 'Material cost', num: true, fmt: (r) => r.complete ? money(r.cost) : '<span class="tag warn">incomplete</span>' },
+      ],
+    },
+    {
+      id: 'items', label: 'All items', source: 'allItems',
+      explain: 'Everything in your Auctionator database for this realm. Click a row for its price history.',
+      defaultSort: ['market', -1],
+      columns: [
+        nameCol,
+        { key: 'current', label: 'Now', num: true, fmt: (r) => r.fresh ? money(r.current) : '<span class="muted small">not listed</span>' },
+        { key: 'market', label: 'Market', num: true, fmt: (r) => money(r.market) },
+        { key: 'low', label: 'Low', num: true, fmt: (r) => money(r.low) },
+        { key: 'high', label: 'High', num: true, fmt: (r) => money(r.high) },
+        { key: 'presence', label: 'Listed', num: true, fmt: (r) => presenceBar(r.presence) },
+        { key: 'avgAvail', label: 'Usual supply', num: true, fmt: (r) => qty(r.avgAvail) },
+        { key: 'trend', label: 'Trend', num: true, fmt: (r) => pct(r.trend, true) },
+      ],
+    },
+  ];
+
+  A.allItems = (model) => [...model.stats.values()].map((st) => ({
+    ...st, id: st.itemId, name: A.displayName(model, st),
+    quality: st.itemId != null && model.info(st.itemId) ? model.info(st.itemId).quality : null,
+  }));
+
+  // ---------- rendering ----------
+  function setStatus(html) { $('status').innerHTML = html; }
+
+  function renderShell() {
+    const has = !!state.model;
+    $('welcome').hidden = has;
+    $('app').hidden = !has;
+    $('clearBtn').hidden = !state.auc || state.isDemo;
+    $('realmWrap').hidden = !state.auc || state.auc.realms.length < 2;
+    if (state.auc) {
+      $('realm').innerHTML = state.auc.realms.map((r) => `<option value="${esc(r.key)}" ${r.key === state.realmKey ? 'selected' : ''}>${esc(r.name)}</option>`).join('');
+    }
+    const chips = [];
+    if (state.isDemo) chips.push('<span class="chip missing">DEMO DATA (fake prices)</span>');
+    else {
+      chips.push(state.auc ? `<span class="chip ok">${esc(state.files.auctionator.name)}</span>` : '<span class="chip missing">Auctionator.lua missing</span>');
+      chips.push(state.scout ? `<span class="chip ok">${esc(state.files.scout.name)}</span>` : '<span class="chip missing">AuctionatorScout.lua missing</span>');
+    }
+    if (has) chips.push(`<span class="chip">last scan ${dateOf(state.model.latestDay)}</span>`);
+    setStatus(chips.join(''));
+    if (!has) return;
+    renderBanner();
+    renderTabs();
+    renderControls();
+    renderView();
+  }
+
+  function renderBanner() {
+    const m = state.model;
+    const out = [];
+    if (state.isDemo) out.push(['info', 'You are looking at <b>synthetic demo data</b>. Prices are made up. Load your own <code>Auctionator.lua</code> and <code>AuctionatorScout.lua</code> to get real suggestions.']);
+    if (!state.scout) out.push(['', 'Without <b>AuctionatorScout.lua</b> there are no item names, recipes or vendor prices, so crafting, vendor flips and skill-ups are unavailable. Install the addon from <code>addon/AuctionatorScout</code>, open each profession window once, type <code>/scout items</code>, then <code>/reload</code>.']);
+    const age = WAS.todayDay() - m.latestDay;
+    if (!state.isDemo && age >= 2) out.push(['', `Your newest scan is <b>${age} days old</b>. Do a full scan in Auctionator before acting on flips.`]);
+    if (state.scout && m.recipes.length === 0) out.push(['', 'No recipes found for this realm. Open your profession windows in-game with the addon installed.']);
+    for (const w of m.warnings) out.push(['', esc(w)]);
+    $('banner').innerHTML = out.map(([cls, h]) => `<div class="banner ${cls}">${h}</div>`).join('');
+  }
+
+  function renderTabs() {
+    $('tabs').innerHTML = TABS.map((t) => {
+      let count = '';
+      if (t.source && (!t.needsScout || state.scout)) count = `<span class="count">${tabRows(t).length}</span>`;
+      return `<button class="tab ${t.id === state.tab ? 'active' : ''}" data-tab="${t.id}">${t.label}${count}</button>`;
+    }).join('');
+  }
+
+  function tabRows(t) {
+    let rows = compute(t.source);
+    if (t.id === 'craft') rows = rows.filter((r) => r.complete || r.unitSell != null);
+    return rows;
+  }
+
+  function control(label, html, title) {
+    return `<label title="${esc(title || '')}">${label} ${html}</label>`;
+  }
+  function renderControls() {
+    const o = state.opts;
+    const sel = (key, options) => `<select data-opt="${key}">${options.map(([v, l]) => `<option value="${v}" ${String(o[key]) === String(v) ? 'selected' : ''}>${l}</option>`).join('')}</select>`;
+    const num = (key, scale, step, min, max) => `<input type="number" data-opt="${key}" data-scale="${scale}" step="${step}" min="${min}" max="${max}" value="${+(o[key] / scale).toFixed(2)}">`;
+    const parts = [
+      control('History', sel('windowDays', [[7, '7 days'], [14, '14 days'], [30, '30 days'], [60, '60 days']]), 'Window used for the market price (median of daily lowest prices)'),
+      control('Sell at', sel('sellBasis', [['conservative', 'lower of now / market'], ['market', 'market (median)'], ['current', 'current lowest']])),
+      control('Buy at', sel('buyBasis', [['current', 'current lowest'], ['market', 'market (median)']])),
+      control('AH cut %', num('cut', 0.01, 1, 0, 50)),
+      control('Min value (g)', num('minValue', 10000, 0.1, 0, 100000), 'Hide items worth less than this in flips, trends and Post now'),
+    ];
+    if (state.tab === 'flips') {
+      parts.push(control('Under market %', num('flipDiscount', 0.01, 5, 5, 95)));
+      parts.push(control('Min listed %', num('minPresence', 0.01, 5, 0, 100), 'Minimum share of scan days the item was listed'));
+    }
+    if (state.scout && ['craft', 'skill', 'enchant', 'overview'].includes(state.tab)) {
+      parts.push(control('', `<input type="checkbox" data-opt="craftReagents" ${o.craftReagents ? 'checked' : ''}> craft reagents when cheaper`));
+      parts.push(control('Recipes of', sel('recipesFrom', [['all', 'all characters'], ['realm', 'characters on this realm']])));
+    }
+    if (state.tab !== 'overview') parts.push(`<label class="search"><input type="search" id="search" placeholder="Filter by name…" value="${esc(state.search)}"></label>`);
+    $('controls').innerHTML = parts.join('');
+  }
+
+  function renderView() {
+    const t = TABS.find((x) => x.id === state.tab);
+    if (t.id === 'overview') return renderOverview();
+    if (t.needsScout && !state.scout) {
+      $('view').innerHTML = `<p class="explain">${t.explain}</p><div class="empty">This view needs <b>AuctionatorScout.lua</b> (recipes, names and vendor prices). See the banner above.</div>`;
+      return;
+    }
+    let rows = tabRows(t);
+    const q = state.search.trim().toLowerCase();
+    if (q) rows = rows.filter((r) => String(r.name).toLowerCase().includes(q) || (r.prof && r.prof.toLowerCase().includes(q)));
+    const [sortKey, dir] = state.sort[t.id] || t.defaultSort;
+    const col = t.columns.find((c) => c.key === sortKey) || t.columns[0];
+    const val = col.sort || ((r) => r[col.key]);
+    rows = rows.slice().sort((a, b) => {
+      const va = val(a), vb = val(b);
+      if (va == null && vb == null) return 0;
+      if (va == null) return 1;
+      if (vb == null) return -1;
+      return (typeof va === 'string' ? va.localeCompare(vb) : va - vb) * dir;
+    });
+    const limit = state.showAll ? rows.length : 200;
+    const head = t.columns.map((c) => `<th class="${c.num ? 'num' : ''} ${c.key === sortKey ? 'sorted' + (dir > 0 ? ' asc' : '') : ''}" data-sort="${c.key}">${c.label}</th>`).join('');
+    const body = rows.slice(0, limit).map((r, i) => `<tr data-row="${i}">${t.columns.map((c) => `<td class="${c.num ? 'num' : ''}">${c.fmt(r)}</td>`).join('')}</tr>`).join('');
+    $('view').innerHTML = `<p class="explain">${t.explain}</p>` + (rows.length
+      ? `<table class="data"><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>` + (rows.length > limit ? `<div class="more"><button class="btn" id="showAll">Show all ${rows.length.toLocaleString()} rows</button></div>` : '')
+      : '<div class="empty">Nothing matches right now.</div>');
+    state.visibleRows = rows;
+  }
+
+  function renderOverview() {
+    const m = state.model;
+    const crafts = state.scout ? compute('crafting').filter((r) => r.profit > 0 && r.presence >= 0.3).sort((a, b) => b.profit - a.profit) : [];
+    const flips = compute('flips').slice().sort((a, b) => b.profit - a.profit);
+    const vflips = state.scout ? compute('vendorFlips').slice().sort((a, b) => b.profit - a.profit) : [];
+    const scarce = compute('scarcity').slice().sort((a, b) => b.market - a.market);
+    const rising = compute('trends').filter((r) => r.trend > 0).sort((a, b) => b.trend - a.trend);
+
+    const kpi = (v, l) => `<div class="kpi"><div class="v">${v}</div><div class="l">${l}</div></div>`;
+    const list = (rows, fmt) => rows.length ? `<ol>${rows.slice(0, 6).map((r) => `<li data-item="${r.id ?? ''}"><span class="name">${itemName(r.name, r.quality)}</span> ${fmt(r)}</li>`).join('')}</ol>` : '<div class="muted small">Nothing right now.</div>';
+    const card = (title, sub, body, tab) => `<div class="card"><h3>${title}</h3><div class="sub">${sub}</div>${body}<div class="link"><a href="#" data-goto="${tab}">See all →</a></div></div>`;
+
+    $('view').innerHTML = `
+      <div class="kpis">
+        ${kpi(m.stats.size.toLocaleString(), 'items tracked')}
+        ${kpi(m.scan.full.length, 'full-scan days on record')}
+        ${kpi(dateOf(m.latestDay), 'latest scan')}
+        ${kpi(state.scout ? m.recipes.length.toLocaleString() : '-', 'recipes known')}
+      </div>
+      <div class="cards">
+        ${state.scout ? card('Most profitable crafts', 'after AH cut, sold on at least 30% of scan days', list(crafts, (r) => `<span class="muted small">${esc(r.prof)}</span> ${money(r.profit, { signed: true, short: true })}`), 'craft') : ''}
+        ${card('Flips', 'cheapest listing far below its usual price', list(flips, (r) => `${money(r.current, { short: true })} <span class="muted small">→</span> ${money(r.market, { short: true })}`), 'flips')}
+        ${state.scout ? card('Vendor flips', 'buy on the AH, sell to a merchant', list(vflips, (r) => money(r.profit, { signed: true })), 'vendor') : ''}
+        ${card('Post now', 'normally listed, little or no supply at last scan', list(scarce, (r) => `<span class="tag warn">${r.status}</span>${r.craftable ? '<span class="tag good">craftable</span>' : ''} ${money(r.market, { short: true })}`), 'scarce')}
+        ${card('Rising prices', 'last 3 days vs. the rest of the window', list(rising, (r) => pct(r.trend, true)), 'trends')}
+      </div>`;
+  }
+
+  // ---------- item drawer ----------
+  function openItem(id) {
+    if (id == null || id === '') return;
+    const m = state.model;
+    id = Number(id);
+    const st = m.stat(id);
+    const info = m.info(id);
+    const entry = m.entries.get(String(id));
+    const engine = A.createCostEngine(m, state.opts);
+    const makes = m.recipes.filter((r) => r.out === id);
+    const uses = m.recipes.filter((r) => r.reagents.some((x) => x.id === id));
+    const posts = m.posts.get(String(id)) || [];
+    const vendorBuy = m.vendorBuy.get(id);
+    const stat = (l, v) => `<div><div class="l">${l}</div><div class="v">${v}</div></div>`;
+
+    let html = `<h2>${itemName(m.name(id), info && info.quality)}</h2>
+      <div class="muted small">#${id}${info && info.subcls ? ' · ' + esc(info.subcls) : ''} · <a href="https://www.wowhead.com/classic/item=${id}" target="_blank" rel="noopener">Wowhead</a></div>`;
+    if (st) {
+      html += `<div class="statgrid">
+        ${stat('Now (last scan)', st.fresh ? money(st.current) : '<span class="muted">not listed</span>')}
+        ${stat(`Market (${state.opts.windowDays}d median)`, money(st.market))}
+        ${stat('Range', money(st.low, { short: true }) + ' – ' + money(st.high, { short: true }))}
+        ${stat('Listed on', Math.round(st.presence * 100) + '% of scan days')}
+        ${stat('Usual supply', qty(st.avgAvail))}
+        ${stat('Merchant pays you', info ? money(info.sell) : '-')}${vendorBuy != null ? stat('Merchant sells it for', money(vendorBuy)) : ''}
+      </div>
+      <div id="chartPrice"></div><div id="chartQty"></div>`;
+    } else {
+      html += '<p class="muted">No auction data for this item on this realm.</p>';
+    }
+    if (makes.length) {
+      html += '<h4>How to make it</h4>';
+      for (const r of makes) {
+        const c = engine.recipeCost(r, 0);
+        html += `<div class="small" style="margin:6px 0"><b>${esc(r.name)}</b> <span class="muted">${esc(r.prof)} · ${esc(r.char)}${r.min !== 1 || r.max !== 1 ? ' · makes ' + r.min + (r.max !== r.min ? '-' + r.max : '') : ''}</span></div>
+          <table class="mini"><tbody>${c.lines.map((l) => `<tr><td>${l.count}×</td><td>${itemName(l.name || m.name(l.id), m.info(l.id) && m.info(l.id).quality)}</td><td class="muted">${l.source === 'craft' ? 'craft: ' + esc(l.via) : l.source || 'no price'}</td><td class="num">${money(l.unit)}</td><td class="num">${money(l.total)}</td></tr>`).join('')}
+          <tr><td></td><td><b>Total</b></td><td></td><td></td><td class="num"><b>${c.complete ? money(c.total) : 'incomplete'}</b></td></tr></tbody></table>`;
+      }
+    }
+    if (uses.length) {
+      html += `<h4>Used in (${uses.length})</h4><div class="small">${[...new Set(uses.map((r) => r.name))].slice(0, 30).map(esc).join(', ')}</div>`;
+    }
+    if (posts.length) {
+      html += `<h4>Your recent postings</h4><table class="mini"><tbody>${posts.slice(-10).reverse().map((p) => `<tr><td>${new Date(p.time * 1000).toLocaleDateString()}</td><td class="num">${p.quantity}×</td><td class="num">${money(p.price)}</td></tr>`).join('')}</tbody></table>`;
+    }
+    $('drawerBody').innerHTML = html;
+    $('drawer').hidden = false;
+
+    if (st && entry) {
+      const days = entry.days.filter((d) => d.day >= m.latestDay - Math.max(30, state.opts.windowDays) + 1);
+      const xMin = m.latestDay - Math.max(30, state.opts.windowDays) + 1, xMax = m.latestDay;
+      WAS.chart.render($('chartPrice'), days.map((d) => ({ x: d.day, y: d.low, d })), {
+        title: 'Lowest price per day', color: 'var(--series-1)', xMin, xMax,
+        fmtAxis: moneyText,
+        fmt: (p) => `lowest ${money(p.d.low)}${p.d.high !== p.d.low ? `<br><span class="muted">highest min ${moneyText(p.d.high)}</span>` : ''}`,
+      });
+      const q = days.filter((d) => d.avail != null);
+      WAS.chart.render($('chartQty'), q.map((d) => ({ x: d.day, y: d.avail })), {
+        title: 'Quantity listed (max per day)', kind: 'bar', color: 'var(--series-2)', xMin, xMax, height: 110,
+        fmtAxis: (v) => Math.round(v).toLocaleString(), fmt: (p) => `${p.y.toLocaleString()} listed`,
+      });
+    }
+  }
+
+  // ---------- events ----------
+  function bind() {
+    const pick = () => $('fileInput').click();
+    $('loadBtn').onclick = pick;
+    $('loadBtn2').onclick = pick;
+    $('demoBtn').onclick = loadDemo;
+    $('demoBtn2').onclick = loadDemo;
+    $('fileInput').onchange = (e) => { handleFiles([...e.target.files]); e.target.value = ''; };
+    $('clearBtn').onclick = async () => {
+      await clearSaved();
+      Object.assign(state, { files: {}, auc: null, scout: null, model: null });
+      renderShell();
+    };
+    $('realm').onchange = (e) => { state.realmKey = e.target.value; localStorage.setItem('was.realm', state.realmKey); rebuild(); };
+    $('drawerClose').onclick = () => { $('drawer').hidden = true; };
+    document.addEventListener('keydown', (e) => { if (e.key === 'Escape') $('drawer').hidden = true; });
+
+    const drop = $('drop');
+    ['dragenter', 'dragover'].forEach((t) => document.addEventListener(t, (e) => { e.preventDefault(); drop.classList.add('over'); }));
+    ['dragleave', 'drop'].forEach((t) => document.addEventListener(t, (e) => { e.preventDefault(); drop.classList.remove('over'); }));
+    document.addEventListener('drop', (e) => { if (e.dataTransfer.files.length) handleFiles([...e.dataTransfer.files]); });
+
+    $('tabs').onclick = (e) => {
+      const b = e.target.closest('[data-tab]');
+      if (!b) return;
+      state.tab = b.dataset.tab; state.search = ''; state.showAll = false;
+      renderTabs(); renderControls(); renderView();
+    };
+    $('controls').addEventListener('change', (e) => {
+      const key = e.target.dataset.opt;
+      if (!key) return;
+      let v;
+      if (e.target.type === 'checkbox') v = e.target.checked;
+      else if (e.target.type === 'number') v = Number(e.target.value) * Number(e.target.dataset.scale);
+      else v = /^\d+$/.test(e.target.value) ? Number(e.target.value) : e.target.value;
+      state.opts[key] = v;
+      localStorage.setItem('was.opts', JSON.stringify(state.opts));
+      if (key === 'windowDays' || key === 'recipesFrom') rebuild();
+      else { state.cache = {}; renderTabs(); renderView(); }
+    });
+    $('controls').addEventListener('input', (e) => {
+      if (e.target.id !== 'search') return;
+      state.search = e.target.value;
+      renderView();
+    });
+    $('view').onclick = (e) => {
+      const th = e.target.closest('th[data-sort]');
+      if (th) {
+        const t = TABS.find((x) => x.id === state.tab);
+        const [k, d] = state.sort[t.id] || t.defaultSort;
+        state.sort[t.id] = [th.dataset.sort, k === th.dataset.sort ? -d : -1];
+        renderView();
+        return;
+      }
+      if (e.target.id === 'showAll') { state.showAll = true; renderView(); return; }
+      const go = e.target.closest('[data-goto]');
+      if (go) { e.preventDefault(); state.tab = go.dataset.goto; renderTabs(); renderControls(); renderView(); return; }
+      const li = e.target.closest('[data-item]');
+      if (li) { openItem(li.dataset.item); return; }
+      const tr = e.target.closest('tr[data-row]');
+      if (tr && state.visibleRows) {
+        const r = state.visibleRows[Number(tr.dataset.row)];
+        const id = r.id ?? (r.recipe && r.recipe.out);
+        if (id != null) openItem(id);
+        else if (r.lines) openItem(r.lines[0] && r.lines[0].id);
+      }
+    };
+  }
+
+  async function start() {
+    bind();
+    renderShell();
+    // URL hash shortcuts, e.g. index.html#demo&tab=craft&item=14046
+    const hash = new URLSearchParams(location.hash.slice(1));
+    if (hash.has('demo')) {
+      loadDemo();
+    } else {
+      const timeout = new Promise((res) => setTimeout(() => res({}), 2000));
+      const saved = await Promise.race([loadSaved(), timeout]);
+      let any = false;
+      for (const kind of ['auctionator', 'scout']) {
+        const f = saved[kind];
+        if (!f || !f.bytes) continue;
+        try { ingest(f.name, f.bytes); any = true; } catch (e) { /* stale/corrupt: ignore */ }
+      }
+      if (any) rebuild();
+    }
+    if (state.model && hash.get('tab') && TABS.some((t) => t.id === hash.get('tab'))) {
+      state.tab = hash.get('tab');
+      renderTabs(); renderControls(); renderView();
+    }
+    if (state.model && hash.get('item')) openItem(hash.get('item'));
+  }
+
+  start();
+})(globalThis.WAS = globalThis.WAS || {});

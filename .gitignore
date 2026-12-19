@@ -1,0 +1,5 @@
+.DS_Store
+node_modules/
+# game data stays out of the repo
+*.lua.bak
+SavedVariables/
