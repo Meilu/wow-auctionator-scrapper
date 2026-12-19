@@ -11,12 +11,15 @@ tests/run.js              node tests/run.js
 
 ## One-time setup (on the PC you play on)
 
-1. Copy `addon/AuctionatorScout` to
-   `C:\Program Files (x86)\World of Warcraft\<game folder>\Interface\AddOns\AuctionatorScout`.
+1. Clone this repo, then double-click **`install-addon.bat`** in it. It finds your WoW install, asks
+   which game version (`_classic_era_`, …) to use, and links `addon\AuctionatorScout` into that
+   version's `Interface\AddOns` with a directory junction. From then on **`git pull` updates the addon**;
+   just `/reload` in-game. (If WoW is somewhere unusual: `install-addon.bat -WowPath "D:\Games\World of Warcraft"`.
+   If it fails with access denied, right-click → Run as administrator.)
    If the addon list says it is out of date, tick **Load out of date AddOns**, or type
    `/dump select(4, GetBuildInfo())` in-game and put that number in the `## Interface:` line of
    `AuctionatorScout.toc`.
-2. Copy the `app` folder anywhere on that PC (or keep using it on this Mac).
+2. The analyser is `app\index.html` in the same clone. Open it in your browser (bookmark it).
 3. In-game, on each character with professions:
    * open every profession window once (Enchanting too). Chat confirms `saved N <profession> recipes`.
    * visit the vendors that sell your reagents (thread, vials, flux, dyes…) so their prices get recorded.
