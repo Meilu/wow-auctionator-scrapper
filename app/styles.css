@@ -26,6 +26,8 @@ body { margin: 0; background: var(--bg); color: var(--text-primary); }
 code { background: var(--surface-3); padding: 1px 5px; border-radius: 4px; font-size: 12px; }
 a { color: var(--accent); }
 a.wh { color: inherit; text-decoration: none; }
+/* Wowhead's tooltip above the item panel and chart tooltips */
+.wowhead-tooltip, [class^="wowhead-tooltip"] { z-index: 1000 !important; }
 a.wh:hover span { text-decoration: underline; }
 
 .topbar { display: flex; align-items: center; gap: 16px; padding: 10px 20px; background: var(--surface-1); border-bottom: 1px solid var(--border); position: sticky; top: 0; z-index: 5; flex-wrap: wrap; }
@@ -64,6 +66,18 @@ main { padding: 0 20px 60px; }
 .controls input[type=number] { width: 70px; }
 .controls .search { margin-left: auto; }
 .controls .search input { width: 220px; }
+
+/* Online version (GitHub Pages): data comes from the upload, no file buttons */
+body.online #loadBtn, body.online #demoBtn, body.online #clearBtn { display: none; }
+
+/* Phones: wide tables scroll sideways inside their box instead of widening the page */
+@media (max-width: 900px) {
+  .tablewrap { overflow-x: auto; }
+  table.data th { position: static; }
+  .controls .search { margin-left: 0; width: 100%; }
+  .controls .search input { width: 100%; box-sizing: border-box; }
+  .controls select { max-width: 100%; }
+}
 
 .explain { color: var(--text-secondary); margin: 14px 0 10px; max-width: 980px; line-height: 1.5; }
 .explain b { color: var(--text-primary); }

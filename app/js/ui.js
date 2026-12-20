@@ -338,7 +338,8 @@
 
   function renderShell() {
     const has = !!state.model;
-    $('welcome').hidden = has;
+    $('welcome').hidden = has || state.online;
+    $('online').hidden = has || !state.online;
     $('app').hidden = !has;
     $('clearBtn').hidden = !state.auc || state.isDemo || !!state.remote;
     $('realmWrap').hidden = !state.auc || state.auc.realms.length < 2;
@@ -440,7 +441,7 @@
     const head = t.columns.map((c) => `<th class="${c.num ? 'num' : ''} ${c.key === sortKey ? 'sorted' + (dir > 0 ? ' asc' : '') : ''}" data-sort="${c.key}">${c.label}</th>`).join('');
     const body = rows.slice(0, limit).map((r, i) => `<tr data-row="${i}">${t.columns.map((c) => `<td class="${c.num ? 'num' : ''}">${c.fmt(r)}</td>`).join('')}</tr>`).join('');
     $('view').innerHTML = `<p class="explain">${t.explain}</p>` + (rows.length
-      ? `<table class="data"><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>` + (rows.length > limit ? `<div class="more"><button class="btn" id="showAll">Show all ${rows.length.toLocaleString()} rows</button></div>` : '')
+      ? `<div class="tablewrap"><table class="data"><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div>` + (rows.length > limit ? `<div class="more"><button class="btn" id="showAll">Show all ${rows.length.toLocaleString()} rows</button></div>` : '')
       : '<div class="empty">Nothing matches right now.</div>');
     state.visibleRows = rows;
   }
@@ -575,6 +576,10 @@
     };
     $('realm').onchange = (e) => { state.realmKey = e.target.value; localStorage.setItem('was.realm', state.realmKey); rebuild(); };
     $('drawerClose').onclick = () => { $('drawer').hidden = true; };
+    // On touch screens a tap on an item name in the panel shows Wowhead's tooltip instead of leaving the app
+    $('drawerBody').addEventListener('click', (e) => {
+      if (e.target.closest('a.wh') && window.matchMedia('(hover: none)').matches) e.preventDefault();
+    });
     document.addEventListener('keydown', (e) => { if (e.key === 'Escape') $('drawer').hidden = true; });
 
     const drop = $('drop');
@@ -645,9 +650,14 @@
     if (hash.has('demo')) {
       loadDemo();
     } else if (base) {
-      setStatus('<span class="chip">Loading your latest data…</span>');
+      // Online version: no file picking, just the latest upload
+      state.online = true;
+      document.body.classList.add('online');
+      renderShell();
       try { await loadRemote(base); online = true; rebuild(); } catch (e) {
-        setStatus(`<span class="chip missing" title="${esc(e.message)}">Couldn't load online data: ${esc(e.message)}</span>`);
+        $('onlineMsg').textContent = "Couldn't load your data";
+        $('onlineDetail').textContent = e.message;
+        return;
       }
     }
     if (!hash.has('demo') && !online) {
