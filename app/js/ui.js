@@ -10,27 +10,57 @@
     opts: { ...WAS.defaultOptions, ...JSON.parse(localStorage.getItem('was.opts') || '{}') },
     tab: 'overview', search: '', sort: {}, showAll: false,
     cache: {},
+    showSettings: false,
+    filters: { prof: '', char: '', sellsOnly: false, watchOnly: false, ...readJSON('was.filters', {}) },
+    watch: new Set(readJSON('was.watch', [])),
   };
+  function readJSON(key, fallback) {
+    try { const v = JSON.parse(localStorage.getItem(key)); return v ?? fallback; } catch (e) { return fallback; }
+  }
+  function writeJSON(key, v) { try { localStorage.setItem(key, JSON.stringify(v)); } catch (e) { /* private mode */ } }
 
   // ---------- formatting ----------
+  // Amounts of 1 gold or more as "26.7g" (exact amount on hover); smaller ones as silver and copper.
   function money(c, opts = {}) {
     if (c == null || !Number.isFinite(c)) return '<span class="muted">-</span>';
     const neg = c < 0;
     c = Math.round(Math.abs(c));
     const g = Math.floor(c / 10000), s = Math.floor((c % 10000) / 100), cc = c % 100;
     let h = '';
-    if (g) h += `<span class="g">${g.toLocaleString()}</span>`;
-    if (s || (g && cc && !opts.short)) h += `<span class="s">${s}</span>`;
-    if (!g || !opts.short) if (cc || (!g && !s)) h += `<span class="c">${cc}</span>`;
+    if (g && !opts.exact) {
+      const gold = c / 10000;
+      const txt = gold >= 100 ? Math.round(gold).toLocaleString() : (Math.round(gold * 10) / 10).toLocaleString(undefined, { maximumFractionDigits: 1 });
+      h = `<span class="g">${txt}</span>`;
+    } else {
+      if (g) h += `<span class="g">${g.toLocaleString()}</span>`;
+      if (s || (g && cc)) h += `<span class="s">${s}</span>`;
+      if (cc || (!g && !s)) h += `<span class="c">${cc}</span>`;
+    }
     const cls = opts.signed ? (neg ? ' neg' : ' pos') : '';
-    return `<span class="money${cls}">${neg ? '−' : opts.signed ? '+' : ''}${h}</span>`;
+    const title = g && !opts.exact ? ` title="${neg ? '−' : ''}${exactText(c)}"` : '';
+    return `<span class="money${cls}"${title}>${neg ? '−' : opts.signed ? '+' : ''}${h}</span>`;
+  }
+  function exactText(c) {
+    const g = Math.floor(c / 10000), s = Math.floor((c % 10000) / 100), cc = c % 100;
+    return [g ? g.toLocaleString() + 'g' : '', s ? s + 's' : '', cc ? cc + 'c' : ''].filter(Boolean).join(' ') || '0c';
   }
   const moneyText = (c) => {
     if (c == null) return '-';
     c = Math.round(c);
-    const g = Math.floor(Math.abs(c) / 10000), s = Math.floor((Math.abs(c) % 10000) / 100);
-    return (c < 0 ? '−' : '') + (g ? g + 'g ' : '') + (s || !g ? s + 's' : '');
+    const a = Math.abs(c), g = a / 10000;
+    if (g >= 1) return (c < 0 ? '−' : '') + (g >= 100 ? Math.round(g) : Math.round(g * 10) / 10) + 'g';
+    const s = Math.floor(a / 100), cc = a % 100;
+    return (c < 0 ? '−' : '') + (s ? s + 's' + (cc ? ' ' : '') : '') + (cc || !s ? cc + 'c' : '');
   };
+  // "5 min ago", "2 h ago", "3 days ago"
+  function ago(ms) {
+    const min = Math.round((Date.now() - ms) / 60000);
+    if (min < 1) return 'just now';
+    if (min < 60) return min + ' min ago';
+    const h = Math.round(min / 60);
+    if (h < 48) return h + ' h ago';
+    return Math.round(h / 24) + ' days ago';
+  }
   const pct = (v, signed) => v == null || !Number.isFinite(v) ? '<span class="muted">-</span>'
     : `<span class="${signed ? (v < 0 ? 'neg' : 'pos') : ''}">${signed && v > 0 ? '+' : ''}${Math.round(v * 100)}%</span>`;
   // A cost that can turn into a profit (negative cost)
@@ -132,8 +162,9 @@
       try {
         const bytes = new Uint8Array(await f.arrayBuffer());
         const kind = ingest(f.name, bytes);
+        state.files[kind].modified = f.lastModified;
         state.isDemo = false;
-        saveFile(kind, { name: f.name, bytes, at: Date.now() });
+        saveFile(kind, { name: f.name, bytes, at: Date.now(), modified: f.lastModified });
       } catch (e) {
         errors.push(e.message);
       }
@@ -179,7 +210,7 @@
   }
 
   // ---------- tabs ----------
-  const nameCol = { key: 'name', label: 'Item', fmt: (r) => itemName(r.name, r.quality, r.kind === 'pet' ? null : r.id), sort: (r) => r.name };
+  const nameCol = { key: 'name', label: 'Item', fmt: (r) => (state.watch.has(r.id) ? '<span class="star-on" title="On your watchlist">★</span> ' : '') + itemName(r.name, r.quality, r.kind === 'pet' ? null : r.id), sort: (r) => r.name };
   // Sold per day (from /scout scan lists) with current competition
   const soldCol = {
     key: 'soldPerDay', label: 'Sold/day', num: true,
@@ -348,15 +379,22 @@
     }
     const chips = [];
     if (state.isDemo) chips.push('<span class="chip missing">DEMO DATA (fake prices)</span>');
-    else {
-      chips.push(state.auc ? `<span class="chip ok">${esc(state.files.auctionator.name)}</span>` : '<span class="chip missing">Auctionator.lua missing</span>');
-      chips.push(state.scout ? `<span class="chip ok">${esc(state.files.scout.name)}</span>` : '<span class="chip missing">AuctionatorScout.lua missing</span>');
+    else if (!state.remote && !state.online) {
+      if (!state.auc) chips.push('<span class="chip missing">Auctionator.lua missing</span>');
+      if (state.auc && !state.scout) chips.push('<span class="chip missing">AuctionatorScout.lua missing</span>');
     }
-    if (state.remote && !state.isDemo) {
-      const t = state.remote.meta && state.remote.meta.synced;
-      chips.push(`<span class="chip ok" title="Loaded from ${esc(state.remote.base)}">online data${t ? ' · uploaded ' + new Date(t * 1000).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : ''}</span>`);
+    if (has && !state.isDemo) {
+      const files = state.remote && state.remote.meta && state.remote.meta.files;
+      const t = files && files['Auctionator.lua'] ? files['Auctionator.lua'].written * 1000
+        : state.remote && state.remote.meta ? state.remote.meta.synced * 1000
+        : state.files.auctionator && state.files.auctionator.modified;
+      if (t) {
+        const stale = Date.now() - t > 24 * 3600 * 1000;
+        const exact = new Date(t).toLocaleString(undefined, { weekday: 'short', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+        chips.push(`<span class="chip ${stale ? 'missing' : 'ok'}" title="Data saved by WoW: ${exact}${stale ? '. Over a day old: log in, scan and /reload' : ''}">updated ${ago(t)}</span>`);
+      }
     }
-    if (has) chips.push(`<span class="chip">last scan ${dateOf(state.model.latestDay)}</span>`);
+    if (has) chips.push(`<span class="chip" title="Newest Auctionator scan in the data">scanned ${shortDate(state.model.latestDay)}</span>`);
     setStatus(chips.join(''));
     if (!has) return;
     renderBanner();
@@ -413,18 +451,64 @@
       parts.push(control('', `<input type="checkbox" data-opt="craftReagents" ${o.craftReagents ? 'checked' : ''}> craft reagents when cheaper`));
       parts.push(control('Recipes of', sel('recipesFrom', [['all', 'all characters'], ['realm', 'characters on this realm']])));
     }
-    if (state.tab !== 'overview') parts.push(`<label class="search"><input type="search" id="search" placeholder="Filter by name…" value="${esc(state.search)}"></label>`);
-    $('controls').innerHTML = parts.join('');
+    const summary = `${o.windowDays}d · ${Math.round(o.cut * 100)}% cut`;
+    const bar = [`<button class="btn small ${state.showSettings ? 'on' : ''}" id="settingsBtn" aria-expanded="${state.showSettings}">⚙ Settings <span class="muted small">${summary}</span></button>`];
+    bar.push(...renderFilters());
+    if (state.tab !== 'overview') {
+      const t = TABS.find((x) => x.id === state.tab);
+      const [sk, sd] = state.sort[t.id] || t.defaultSort;
+      // On phones the table header is hidden, so sorting gets its own menu
+      bar.push(`<label class="mobile-only">Sort <select id="sortSel">${t.columns.map((c) => [[c.key, -1], [c.key, 1]].map(([k, d]) => `<option value="${k}|${d}" ${k === sk && d === sd ? 'selected' : ''}>${esc(c.label)} ${d < 0 ? (c.num ? '↓ high first' : '↓ Z–A') : (c.num ? '↑ low first' : '↑ A–Z')}</option>`).join('')).join('')}</select></label>`);
+      bar.push(`<label class="search"><input type="search" id="search" placeholder="Filter by name…" value="${esc(state.search)}"></label>`);
+    }
+    // The settings panel opens right under the ⚙ button
+    bar.splice(1, 0, `<div class="settings" id="settings" ${state.showSettings ? '' : 'hidden'}>${parts.join('')}</div>`);
+    $('controls').innerHTML = bar.join('');
+  }
+
+  // Tab-specific filters that stay visible (profession, character, sells only, watchlist)
+  function renderFilters() {
+    const f = state.filters;
+    const out = [];
+    const m = state.model;
+    if (state.scout && ['craft', 'skill', 'enchant'].includes(state.tab)) {
+      const profs = [...new Set(m.recipes.map((r) => r.prof))].sort();
+      const chars = [...new Set(m.recipes.map((r) => r.char))].sort();
+      const sel = (key, label, list) => `<label>${label} <select data-filter="${key}"><option value="">all</option>${list.map((v) => `<option ${f[key] === v ? 'selected' : ''}>${esc(v)}</option>`).join('')}</select></label>`;
+      if (profs.length > 1) out.push(sel('prof', 'Profession', profs));
+      if (chars.length > 1) out.push(sel('char', 'Character', chars));
+    }
+    if (state.tab === 'craft') {
+      out.push(`<label title="Hide recipes that are rarely listed (under 30% of scan days) or where none of the watched auctions sold"><input type="checkbox" data-filter="sellsOnly" ${f.sellsOnly ? 'checked' : ''}> only what sells</label>`);
+    }
+    if (state.tab === 'items') {
+      out.push(`<label><input type="checkbox" data-filter="watchOnly" ${f.watchOnly ? 'checked' : ''}> ★ watchlist only</label>`);
+    }
+    return out;
+  }
+  function applyFilters(t, rows) {
+    const f = state.filters;
+    if (['craft', 'skill', 'enchant'].includes(t.id)) {
+      if (f.prof) rows = rows.filter((r) => r.prof === f.prof);
+      if (f.char) rows = rows.filter((r) => (r.chars ? r.chars.includes(f.char) : r.char === f.char));
+    }
+    if (t.id === 'craft' && f.sellsOnly) rows = rows.filter((r) => r.presence >= 0.3 && r.soldPerDay !== 0);
+    if (t.id === 'items' && f.watchOnly) rows = rows.filter((r) => state.watch.has(r.id));
+    return rows;
+  }
+
+  function explainBox(html) {
+    return `<details class="explain"><summary>ⓘ How to read this</summary><p>${html}</p></details>`;
   }
 
   function renderView() {
     const t = TABS.find((x) => x.id === state.tab);
     if (t.id === 'overview') return renderOverview();
     if (t.needsScout && !state.scout) {
-      $('view').innerHTML = `<p class="explain">${t.explain}</p><div class="empty">This view needs <b>AuctionatorScout.lua</b> (recipes, names and vendor prices). See the banner above.</div>`;
+      $('view').innerHTML = explainBox(t.explain) + `<div class="empty">This view needs <b>AuctionatorScout.lua</b> (recipes, names and vendor prices). See the banner above.</div>`;
       return;
     }
-    let rows = tabRows(t);
+    let rows = applyFilters(t, tabRows(t));
     const q = state.search.trim().toLowerCase();
     if (q) rows = rows.filter((r) => String(r.name).toLowerCase().includes(q) || (r.prof && r.prof.toLowerCase().includes(q)));
     const [sortKey, dir] = state.sort[t.id] || t.defaultSort;
@@ -439,8 +523,8 @@
     });
     const limit = state.showAll ? rows.length : 200;
     const head = t.columns.map((c) => `<th class="${c.num ? 'num' : ''} ${c.key === sortKey ? 'sorted' + (dir > 0 ? ' asc' : '') : ''}" data-sort="${c.key}">${c.label}</th>`).join('');
-    const body = rows.slice(0, limit).map((r, i) => `<tr data-row="${i}">${t.columns.map((c) => `<td class="${c.num ? 'num' : ''}">${c.fmt(r)}</td>`).join('')}</tr>`).join('');
-    $('view').innerHTML = `<p class="explain">${t.explain}</p>` + (rows.length
+    const body = rows.slice(0, limit).map((r, i) => `<tr data-row="${i}">${t.columns.map((c, ci) => `<td class="${c.num ? 'num' : ''}${ci === 0 ? ' first' : ''}${c.key === sortKey ? ' sorted' : ''}" data-label="${esc(c.label)}">${c.fmt(r)}</td>`).join('')}</tr>`).join('');
+    $('view').innerHTML = explainBox(t.explain) + (rows.length
       ? `<div class="tablewrap"><table class="data"><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div>` + (rows.length > limit ? `<div class="more"><button class="btn" id="showAll">Show all ${rows.length.toLocaleString()} rows</button></div>` : '')
       : '<div class="empty">Nothing matches right now.</div>');
     state.visibleRows = rows;
@@ -458,7 +542,38 @@
     const list = (rows, fmt) => rows.length ? `<ol>${rows.slice(0, 6).map((r) => `<li data-item="${r.id ?? ''}"><span class="name">${itemName(r.name, r.quality, r.id)}</span> ${fmt(r)}</li>`).join('')}</ol>` : '<div class="muted small">Nothing right now.</div>';
     const card = (title, sub, body, tab) => `<div class="card"><h3>${title}</h3><div class="sub">${sub}</div>${body}<div class="link"><a href="#" data-goto="${tab}">See all →</a></div></div>`;
 
+    // "What to do today": the few actions worth doing right now, from every analysis
+    const isRecipe = (r) => { const i = r.id != null ? m.info(r.id) : null; return !!i && /^recipe$/i.test(i.cls || ''); };
+    const craftById = new Map(crafts.map((r) => [r.id, r]));
+    const todo = [];
+    for (const r of crafts.slice(0, 3)) {
+      todo.push({ r, act: 'Craft', cls: 'craft', amount: r.profit, detail: `${esc(r.prof)}${r.soldPerDay != null ? ` · sells ${rate(r.soldPerDay)}/day` : ` · listed ${Math.round(r.presence * 100)}% of days`}` });
+    }
+    for (const r of scarce.filter((x) => x.craftable && craftById.has(x.id) && !crafts.slice(0, 3).includes(craftById.get(x.id))).slice(0, 2)) {
+      todo.push({ r, act: 'Craft & post', cls: 'post', amount: craftById.get(r.id).profit, detail: `${r.status}, usually ${qty(r.usual)} listed` });
+    }
+    for (const r of flips.filter((x) => x.presence >= 0.7 && !(x.trend != null && x.trend < -0.15) && !isRecipe(x)).slice(0, 2)) {
+      todo.push({ r, act: 'Buy & resell', cls: 'flip', amount: r.profit, detail: `buy at ${money(r.current)}, usually ${money(r.market)}` });
+    }
+    for (const r of vflips.filter((x) => x.profit >= 100).slice(0, 2)) {
+      todo.push({ r, act: 'Buy & vendor', cls: 'vendor', amount: r.profit, detail: `buy at ${money(r.current, { exact: true })}, merchant pays ${money(r.vendor, { exact: true })}` });
+    }
+    const todoHtml = todo.length
+      ? `<ul class="todo">${todo.map((x) => `<li data-item="${x.r.id ?? ''}"><span class="act ${x.cls}">${x.act}</span><span class="what">${itemName(x.r.name, x.r.quality, x.r.id)}<span class="muted small">${x.detail}</span></span><span class="amt">${money(x.amount, { signed: true })}<span class="muted small">each</span></span></li>`).join('')}</ul>`
+      : '<div class="muted small">Nothing stands out right now. Scan again later.</div>';
+
+    // Watchlist: items you starred in the item panel
+    const watched = [...state.watch].map((id) => ({ id, st: m.stat(id), info: m.info(id) })).filter((x) => x.st || x.info);
+    const watchHtml = watched.length
+      ? `<ul class="watch">${watched.map(({ id, st, info }) => {
+        const sales = m.sales ? m.sales(id) : null;
+        return `<li data-item="${id}"><span class="what">${itemName(m.name(id), info && info.quality, id)}</span><span class="num">${st && st.fresh ? money(st.current) : '<span class="muted small">not listed</span>'}</span><span class="num muted small">usually ${st ? money(st.market) : '-'}</span><span class="num">${st ? pct(st.trend, true) : ''}</span><span class="num muted small">${sales ? rate(sales.perDay) + '/day' : ''}</span></li>`;
+      }).join('')}</ul>`
+      : '';
+
     $('view').innerHTML = `
+      <div class="card today"><h3>What to do today</h3><div class="sub">The best few actions from all tabs. Tap one for details.</div>${todoHtml}</div>
+      ${watchHtml ? `<div class="card watchcard"><h3>★ Watchlist</h3><div class="sub">Star items in their detail panel to keep an eye on them here</div>${watchHtml}</div>` : ''}
       <div class="kpis">
         ${kpi(m.stats.size.toLocaleString(), 'items tracked')}
         ${kpi(m.scan.full.length, 'full-scan days on record')}
@@ -490,7 +605,8 @@
     const vendorBuy = m.vendorBuy.get(id);
     const stat = (l, v) => `<div><div class="l">${l}</div><div class="v">${v}</div></div>`;
 
-    let html = `<h2>${itemName(m.name(id), info && info.quality, id)}</h2>
+    const watched = state.watch.has(id);
+    let html = `<h2><button class="star ${watched ? 'on' : ''}" data-watch="${id}" title="${watched ? 'Remove from watchlist' : 'Add to watchlist'}">${watched ? '★' : '☆'}</button> ${itemName(m.name(id), info && info.quality, id)}</h2>
       <div class="muted small">#${id}${info && info.subcls ? ' · ' + esc(info.subcls) : ''} · <a href="${wowheadUrl(id)}" target="_blank" rel="noopener">Wowhead</a></div>`;
     if (st) {
       html += `<div class="statgrid">
@@ -548,8 +664,11 @@
     if (st && entry) {
       const days = entry.days.filter((d) => d.day >= m.latestDay - Math.max(30, state.opts.windowDays) + 1);
       const xMin = m.latestDay - Math.max(30, state.opts.windowDays) + 1, xMax = m.latestDay;
+      const salePts = m.salesHistory ? m.salesHistory(id).filter((s) => s.day >= xMin && s.avg != null) : [];
       WAS.chart.render($('chartPrice'), days.map((d) => ({ x: d.day, y: d.low, d })), {
-        title: 'Lowest price per day', color: 'var(--series-1)', xMin, xMax,
+        title: 'Lowest price per day' + (st.market != null ? ' · dashed: market' : '') + (salePts.length ? ' · dots: sales' : ''), color: 'var(--series-1)', xMin, xMax,
+        refLine: st.market != null ? { y: st.market, label: 'market ' + moneyText(st.market) } : null,
+        marks: salePts.map((s) => ({ x: s.day, y: s.avg, tip: `${s.units} sold at ~${moneyText(s.avg)} each` })),
         fmtAxis: moneyText,
         fmt: (p) => `lowest ${money(p.d.low)}${p.d.high !== p.d.low ? `<br><span class="muted">highest min ${moneyText(p.d.high)}</span>` : ''}`,
       });
@@ -579,6 +698,16 @@
     // On touch screens a tap on an item name in the panel shows Wowhead's tooltip instead of leaving the app
     $('drawerBody').addEventListener('click', (e) => {
       if (e.target.closest('a.wh') && window.matchMedia('(hover: none)').matches) e.preventDefault();
+      const star = e.target.closest('[data-watch]');
+      if (star) {
+        const id = Number(star.dataset.watch);
+        if (state.watch.has(id)) state.watch.delete(id); else state.watch.add(id);
+        writeJSON('was.watch', [...state.watch]);
+        star.textContent = state.watch.has(id) ? '★' : '☆';
+        star.classList.toggle('on', state.watch.has(id));
+        star.title = state.watch.has(id) ? 'Remove from watchlist' : 'Add to watchlist';
+        if (state.tab === 'overview') renderOverview(); else renderView();
+      }
     });
     document.addEventListener('keydown', (e) => { if (e.key === 'Escape') $('drawer').hidden = true; });
 
@@ -593,7 +722,26 @@
       state.tab = b.dataset.tab; state.search = ''; state.showAll = false;
       renderTabs(); renderControls(); renderView();
     };
+    $('controls').addEventListener('click', (e) => {
+      if (!e.target.closest('#settingsBtn')) return;
+      state.showSettings = !state.showSettings;
+      renderControls();
+    });
     $('controls').addEventListener('change', (e) => {
+      if (e.target.id === 'sortSel') {
+        const [k, d] = e.target.value.split('|');
+        state.sort[state.tab] = [k, Number(d)];
+        renderView();
+        return;
+      }
+      const fkey = e.target.dataset.filter;
+      if (fkey) {
+        state.filters[fkey] = e.target.type === 'checkbox' ? e.target.checked : e.target.value;
+        writeJSON('was.filters', state.filters);
+        state.showAll = false;
+        renderView();
+        return;
+      }
       const key = e.target.dataset.opt;
       if (!key) return;
       let v;
@@ -604,6 +752,7 @@
       localStorage.setItem('was.opts', JSON.stringify(state.opts));
       if (key === 'windowDays' || key === 'recipesFrom') rebuild();
       else { state.cache = {}; renderTabs(); renderView(); }
+      renderControls(); // update the settings summary
     });
     $('controls').addEventListener('input', (e) => {
       if (e.target.id !== 'search') return;
@@ -667,7 +816,7 @@
       for (const kind of ['auctionator', 'scout']) {
         const f = saved[kind];
         if (!f || !f.bytes) continue;
-        try { ingest(f.name, f.bytes); any = true; } catch (e) { /* stale/corrupt: ignore */ }
+        try { const k = ingest(f.name, f.bytes); state.files[k].modified = f.modified || f.at; any = true; } catch (e) { /* stale/corrupt: ignore */ }
       }
       if (any) rebuild();
     }

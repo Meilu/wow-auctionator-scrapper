@@ -348,6 +348,21 @@
       return res;
     }
 
+    // Sales per comparison for one item, for the price chart: [{ t, day, units, avg }]
+    function salesHistory(id) {
+      if (!market) return [];
+      id = Number(id);
+      const out = [];
+      for (const r of market.sales) {
+        const x = r.items.get(id);
+        if (!x || !x.units) continue;
+        const d = new Date(r.t * 1000);
+        const day = Math.round((new Date(d.getFullYear(), d.getMonth(), d.getDate()) - new Date(2020, 0, 1)) / 86400000);
+        out.push({ t: r.t, day, units: x.units, avg: x.value / x.units });
+      }
+      return out;
+    }
+
     // Estimated sales: units bought per day while we were watching. null = unknown
     function sales(id) {
       if (!salesSum.watched) return null;
@@ -367,7 +382,7 @@
 
     return {
       realm, realmName, entries, stats, scan, latestDay, windowStart, ctx,
-      market, salesSummary: salesSum, listing, sales,
+      market, salesSummary: salesSum, listing, sales, salesHistory,
       vendorBuy, items, recipes, posts: auc.posts, scout, auc,
       warnings: [...auc.warnings, ...(realm._bad ? [realm._bad + ' price entries could not be decoded and were skipped.'] : [])],
       stat(id) { return stats.get(String(id)) || null; },

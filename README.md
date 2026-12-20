@@ -52,6 +52,9 @@ The app can run on GitHub Pages and load your latest data on its own:
    them, and adds a Windows scheduled task that uploads them again whenever WoW saves them (checked
    every 10 minutes; WoW saves on logout and `/reload`).
 
+On your phone, use the browser's *Add to Home Screen* to open it like an app. Star (☆) items in their
+detail panel to keep them in the **Watchlist** on the overview.
+
 The data goes to a separate `data` branch that holds only the latest upload, so the repository doesn't
 grow and `main` is untouched. Anyone with the link can see it (prices, recipes, character names).
 To stop: `powershell -File sync-data.ps1 -Uninstall`. Log: `sync-data.log`.

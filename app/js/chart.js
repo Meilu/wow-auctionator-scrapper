@@ -23,7 +23,8 @@
     return ticks;
   }
 
-  // points: [{x: day, y: value}] ; opts: {title, kind: 'line'|'bar', color, fmt(y) -> html, fmtAxis(y) -> text, xMin, xMax}
+  // points: [{x: day, y: value}] ; opts: {title, kind: 'line'|'bar', color, fmt(y) -> html, fmtAxis(y) -> text, xMin, xMax,
+  //   refLine: {y, label} dashed reference line, marks: [{x, y, tip}] extra dots (e.g. sales)}
   function render(container, points, opts) {
     container.innerHTML = '';
     container.classList.add('chart');
@@ -45,7 +46,9 @@
 
     const xMin = opts.xMin ?? Math.min(...points.map((p) => p.x));
     const xMax = opts.xMax ?? Math.max(...points.map((p) => p.x));
-    const ys = points.map((p) => p.y);
+    const ys = points.map((p) => p.y)
+      .concat(opts.refLine ? [opts.refLine.y] : [])
+      .concat((opts.marks || []).map((p) => p.y));
     const yMin = opts.kind === 'bar' ? 0 : Math.min(...ys) * 0.95;
     const ticks = niceTicks(yMin, Math.max(...ys), 4);
     const y0 = opts.kind === 'bar' ? 0 : ticks[0], y1 = ticks[ticks.length - 1];
@@ -91,6 +94,15 @@
       }
     }
 
+    if (opts.refLine) {
+      el('line', { class: 'refline', x1: m.l, x2: W - m.r, y1: Y(opts.refLine.y), y2: Y(opts.refLine.y) }, svg);
+      if (opts.refLine.label) el('text', { class: 'reflabel', x: W - m.r - 2, y: Y(opts.refLine.y) - 4, 'text-anchor': 'end' }, svg).textContent = opts.refLine.label;
+    }
+    for (const p of opts.marks || []) {
+      const c = el('circle', { class: 'mark', cx: X(p.x), cy: Y(p.y), r: 4 }, svg);
+      if (p.tip) el('title', {}, c).textContent = p.tip;
+    }
+
     // hover layer
     const cross = el('line', { class: 'crosshair', y1: m.t, y2: H - m.b, visibility: 'hidden' }, svg);
     const dot = el('circle', { r: 5, fill: opts.color, stroke: '#191919', 'stroke-width': 2, visibility: 'hidden' }, svg);
@@ -103,7 +115,8 @@
       for (const p of points) if (Math.abs(X(p.x) - px) < Math.abs(X(best.x) - px)) best = p;
       cross.setAttribute('x1', X(best.x)); cross.setAttribute('x2', X(best.x)); cross.setAttribute('visibility', 'visible');
       if (opts.kind !== 'bar') { dot.setAttribute('cx', X(best.x)); dot.setAttribute('cy', Y(best.y)); dot.setAttribute('visibility', 'visible'); }
-      tip.innerHTML = `<div class="muted">${WAS.dayToDate(best.x).toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' })}</div>${opts.fmt(best)}`;
+      const sold = (opts.marks || []).filter((p) => p.x === best.x && p.tip).map((p) => `<div style="color:var(--good)">● ${p.tip}</div>`).join('');
+      tip.innerHTML = `<div class="muted">${WAS.dayToDate(best.x).toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' })}</div>${opts.fmt(best)}${sold}`;
       tip.hidden = false;
       tip.style.left = Math.min(window.innerWidth - tip.offsetWidth - 8, ev.clientX + 14) + 'px';
       tip.style.top = (ev.clientY - 10) + 'px';
