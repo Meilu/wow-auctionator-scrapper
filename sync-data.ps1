@@ -99,8 +99,13 @@ function Sync([string]$svDir, [switch]$Always) {
     $infos = $paths | ForEach-Object { Get-Item $_ }
   }
   $stamp = ($infos | ForEach-Object { '{0}:{1}:{2}' -f $_.Name, $_.Length, $_.LastWriteTimeUtc.Ticks }) -join '|'
-  $last = if (Test-Path $stateFile) { (Get-Content $stateFile -Raw | ConvertFrom-Json).stamp } else { $null }
-  if (-not $Always -and $stamp -eq $last) { return $false }
+  $state = if (Test-Path $stateFile) { Get-Content $stateFile -Raw | ConvertFrom-Json } else { $null }
+  if (-not $Always -and $state -and $stamp -eq $state.stamp) {
+    # Nothing new; note the check so you can see the scheduled task is running
+    $state | Add-Member -NotePropertyName lastCheck -NotePropertyValue $now.ToString('o') -Force
+    $state | ConvertTo-Json | Set-Content $stateFile -Encoding UTF8
+    return $false
+  }
 
   # Write the files straight into git's object store (no checkout needed)
   $blobs = @{}
@@ -115,15 +120,24 @@ function Sync([string]$svDir, [switch]$Always) {
   [IO.File]::WriteAllText($metaPath, ($meta | ConvertTo-Json -Depth 4))
   $blobs['meta.json'] = (Invoke-Git hash-object -w --no-filters -- $metaPath)
 
-  $treeInput = ($blobs.GetEnumerator() | ForEach-Object { "100644 blob $($_.Value)`t$($_.Key)" }) -join "`n"
-  $tree = ($treeInput | & git -C $repo mktree)
-  if ($LASTEXITCODE -ne 0 -or -not $tree) { throw 'git mktree failed' }
+  # Build the tree in a temporary index (piping text into git from Windows PowerShell adds a
+  # carriage return to the last file name, so no stdin here)
+  $index = Join-Path $env:TEMP 'auctionator-scout-index'
+  Remove-Item $index -ErrorAction SilentlyContinue
+  $env:GIT_INDEX_FILE = $index
+  try {
+    foreach ($b in $blobs.GetEnumerator()) { Invoke-Git update-index --add --cacheinfo "100644,$($b.Value),$($b.Key)" | Out-Null }
+    $tree = Invoke-Git write-tree
+  } finally {
+    Remove-Item Env:GIT_INDEX_FILE -ErrorAction SilentlyContinue
+    Remove-Item $index -ErrorAction SilentlyContinue
+  }
   $env:GIT_AUTHOR_NAME = 'Auctionator Scout sync'; $env:GIT_AUTHOR_EMAIL = 'sync@localhost'
   $env:GIT_COMMITTER_NAME = $env:GIT_AUTHOR_NAME; $env:GIT_COMMITTER_EMAIL = $env:GIT_AUTHOR_EMAIL
-  $commit = (Invoke-Git commit-tree $tree.Trim() -m ("SavedVariables " + $now.ToString('yyyy-MM-dd HH:mm')))
+  $commit = (Invoke-Git commit-tree $tree -m ("SavedVariables " + $now.ToString('yyyy-MM-dd HH:mm')))
   Invoke-Git push --force --quiet origin "${commit}:refs/heads/data" | Out-Null
 
-  @{ stamp = $stamp; commit = $commit; at = $now.ToString('o') } | ConvertTo-Json | Set-Content $stateFile -Encoding UTF8
+  @{ stamp = $stamp; commit = $commit; at = $now.ToString('o'); lastCheck = $now.ToString('o') } | ConvertTo-Json | Set-Content $stateFile -Encoding UTF8
   $sizes = ($infos | ForEach-Object { '{0} {1:N1} MB' -f $_.Name, ($_.Length / 1MB) }) -join ', '
   Log "uploaded $sizes"
   return $true

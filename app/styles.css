@@ -26,8 +26,6 @@ body { margin: 0; background: var(--bg); color: var(--text-primary); }
 code { background: var(--surface-3); padding: 1px 5px; border-radius: 4px; font-size: 12px; }
 a { color: var(--accent); }
 a.wh { color: inherit; text-decoration: none; }
-/* Wowhead's tooltip above the item panel and chart tooltips */
-.wowhead-tooltip, [class^="wowhead-tooltip"] { z-index: 1000 !important; }
 a.wh:hover span { text-decoration: underline; }
 
 .topbar { display: flex; align-items: center; gap: 16px; padding: 10px 20px; background: var(--surface-1); border-bottom: 1px solid var(--border); position: sticky; top: 0; z-index: 5; flex-wrap: wrap; }

@@ -221,7 +221,7 @@
         return `<span class="muted" title="${why}">-</span>`;
       }
       const d = r.daysOfSupply;
-      const supply = r.listedNow != null ? `${qty(r.listedNow)} listed · ${r.sellers} seller${r.sellers === 1 ? '' : 's'}` : '';
+      const supply = r.listedNow != null ? `${qty(r.listedNow)} listed` + (r.sellers ? ` · ${r.sellers} seller${r.sellers === 1 ? '' : 's'}` : '') : '';
       const slow = r.soldPerDay === 0 ? ' <span class="tag warn" title="None of the watched auctions were bought">none sold</span>'
         : d != null && d > 7 ? ` <span class="tag warn" title="At this rate the current listings take ${Math.round(d)} days to sell">${Math.round(d)}d of stock</span>` : '';
       return `${rate(r.soldPerDay)}${slow}<div class="muted small">${supply}</div>`;
@@ -635,7 +635,7 @@
       }
       if (lst) {
         html += stat('Listed now', `${qty(lst.units)} in ${lst.auctions} auction${lst.auctions === 1 ? '' : 's'}${lst.mine ? ` <span class="muted small">(${qty(lst.mine)} of them yours)</span>` : ''}`)
-          + stat('Sellers', String(lst.sellers));
+          + stat('Sellers', lst.sellers ? String(lst.sellers) : '<span class="muted">unknown</span>');
       }
       html += '</div>';
       if (lst && lst.list.length) {
