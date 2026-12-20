@@ -117,6 +117,7 @@
         presence: st ? st.presence : 0, avgAvail: st ? st.avgAvail : null, fresh: st ? st.fresh : false,
         market: st ? st.market : null, current: st ? st.current : null, trend: st ? st.trend : null,
         chars: r.chars, prof: r.prof, difficulty: r.difficulty,
+        ...marketFacts(model, r.out, st),
       });
     }
     return rows;
@@ -214,6 +215,17 @@
     });
   }
 
+  // Sales, competition and supply facts shared by several tabs.
+  function marketFacts(model, id, st) {
+    const sales = model.sales ? model.sales(id) : null;
+    const lst = model.listing ? model.listing(id) : null;
+    return {
+      soldPerDay: sales ? sales.perDay : null, sales,
+      listedNow: lst ? lst.units : null, sellers: lst ? lst.sellers : null, daysOfSupply: sales ? sales.daysOfSupply : null,
+      firstSeenDay: st ? st.firstSeenDay : null, supplyChange: st ? st.supplyChange : null,
+    };
+  }
+
   function displayName(model, st) {
     if (st.kind === 'pet') return 'Pet #' + st.key.slice(2);
     if (st.itemId == null) return st.key;
@@ -224,5 +236,5 @@
     return info ? info.quality : null;
   }
 
-  WAS.analysis = { crafting, flips, vendorFlips, scarcity, trends, skillUps, services, createCostEngine, sellPrice, displayName };
+  WAS.analysis = { marketFacts, crafting, flips, vendorFlips, scarcity, trends, skillUps, services, createCostEngine, sellPrice, displayName };
 })(globalThis.WAS = globalThis.WAS || {});

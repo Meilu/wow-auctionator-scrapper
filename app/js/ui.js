@@ -37,12 +37,26 @@
   const costOrProfit = (c) => c != null && c < 0 ? `${money(-c, { signed: true })} <span class="muted small">profit</span>` : money(c);
   const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
   const qty = (v) => v == null ? '<span class="muted">-</span>' : Math.round(v).toLocaleString();
-  function itemName(name, quality) {
-    return `<span class="q${quality ?? 1}">${esc(name)}</span>`;
+  // Item names link to Wowhead's WoW Forever database; its tooltip script
+  // (index.html) shows the in-game tooltip on hover.
+  const wowheadUrl = (id) => `https://www.wowhead.com/forever/item=${id}`;
+  function itemName(name, quality, id) {
+    const span = `<span class="q${quality ?? 1}">${esc(name)}</span>`;
+    return id != null && id !== '' ? `<a class="wh" href="${wowheadUrl(id)}" target="_blank" rel="noopener">${span}</a>` : span;
+  }
+  // Wowhead adds icons to links it hasn't seen yet; ask it to look again after each render
+  let whTimer = null;
+  function refreshWowhead() {
+    clearTimeout(whTimer);
+    whTimer = setTimeout(() => { try { if (window.$WowheadPower) window.$WowheadPower.refreshLinks(); } catch (e) { /* offline */ } }, 50);
   }
   function presenceBar(p) {
     return `<span class="bar" style="width:${Math.round(p * 40)}px"></span>${Math.round(p * 100)}%`;
   }
+  const rate = (v) => v == null ? '<span class="muted">-</span>' : v >= 10 ? Math.round(v).toLocaleString() : v >= 1 ? v.toFixed(1) : v > 0 ? v.toFixed(2) : '0';
+  const pctText = (v) => (v > 0 ? '+' : '') + Math.round(v * 100) + '%';
+  const shortDate = (day) => WAS.dayToDate(day).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+  const BAND_TEXT = { 0: '< 30 min', 1: '30 min – 2 h', 2: '2 – 12 h', 3: '12 – 48 h' };
   const dateOf = (day) => WAS.dayToDate(day).toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' });
 
   // ---------- persistence (IndexedDB keeps the last files between visits) ----------
@@ -67,6 +81,31 @@
   }
   async function clearSaved() {
     try { const db = await idb(); db.transaction('files', 'readwrite').objectStore('files').clear(); } catch (e) { /* ignore */ }
+  }
+
+  // ---------- online data ----------
+  // On GitHub Pages (<owner>.github.io/<repo>/app/) the app loads the newest SavedVariables that
+  // sync-data.ps1 uploads to the repository's "data" branch. ?data=<url/> points it elsewhere.
+  function remoteBase() {
+    const q = new URLSearchParams(location.search);
+    if (q.get('data')) return q.get('data').replace(/\/?$/, '/');
+    const owner = /^([^.]+)\.github\.io$/i.exec(location.hostname);
+    const repo = location.pathname.split('/').filter(Boolean)[0];
+    return owner && repo ? `https://raw.githubusercontent.com/${owner[1]}/${repo}/data/` : null;
+  }
+  async function loadRemote(base) {
+    const bust = '?t=' + Date.now(); // skip caches: always the latest upload
+    const get = async (name) => {
+      const r = await fetch(base + name + bust, { cache: 'no-store' });
+      if (!r.ok) throw new Error(`${name}: ${r.status === 404 ? 'not uploaded yet (run setup-online.bat on your PC)' : 'HTTP ' + r.status}`);
+      return new Uint8Array(await r.arrayBuffer());
+    };
+    const meta = await fetch(base + 'meta.json' + bust, { cache: 'no-store' }).then((r) => (r.ok ? r.json() : null)).catch(() => null);
+    const [auc, scout] = await Promise.all([get('Auctionator.lua'), get('AuctionatorScout.lua').catch(() => null)]);
+    ingest('Auctionator.lua', auc);
+    if (scout) ingest('AuctionatorScout.lua', scout);
+    state.isDemo = false;
+    state.remote = { base, meta };
   }
 
   // ---------- loading ----------
@@ -100,6 +139,7 @@
       }
     }
     if (errors.length) alert(errors.join('\n\n'));
+    state.remote = null;
     rebuild();
   }
 
@@ -139,12 +179,43 @@
   }
 
   // ---------- tabs ----------
-  const nameCol = { key: 'name', label: 'Item', fmt: (r) => itemName(r.name, r.quality), sort: (r) => r.name };
+  const nameCol = { key: 'name', label: 'Item', fmt: (r) => itemName(r.name, r.quality, r.kind === 'pet' ? null : r.id), sort: (r) => r.name };
+  // Sold per day (from /scout scan lists) with current competition
+  const soldCol = {
+    key: 'soldPerDay', label: 'Sold/day', num: true,
+    fmt: (r) => {
+      if (r.soldPerDay == null) {
+        const why = state.model && state.model.salesSummary && state.model.salesSummary.watched
+          ? 'Not on the AH while watched' : 'Needs two auction lists: /scout scan at the AH, a few hours apart';
+        return `<span class="muted" title="${why}">-</span>`;
+      }
+      const d = r.daysOfSupply;
+      const supply = r.listedNow != null ? `${qty(r.listedNow)} listed · ${r.sellers} seller${r.sellers === 1 ? '' : 's'}` : '';
+      const slow = r.soldPerDay === 0 ? ' <span class="tag warn" title="None of the watched auctions were bought">none sold</span>'
+        : d != null && d > 7 ? ` <span class="tag warn" title="At this rate the current listings take ${Math.round(d)} days to sell">${Math.round(d)}d of stock</span>` : '';
+      return `${rate(r.soldPerDay)}${slow}<div class="muted small">${supply}</div>`;
+    },
+  };
+  // First seen after your first three full scans: genuinely new on the AH
+  const isNew = (day) => {
+    const full = state.model ? state.model.scan.full : [];
+    return day != null && full.length > 3 && day > full[2];
+  };
+  // How often listed, since when, and how supply moved
+  const listedCol = {
+    key: 'presence', label: 'Listed', num: true,
+    fmt: (r) => {
+      const notes = [];
+      if (isNew(r.firstSeenDay)) notes.push(`<span class="tag warn" title="First seen on the AH on this day; it wasn't listed in your earlier scans">new since ${shortDate(r.firstSeenDay)}</span>`);
+      if (r.supplyChange != null && Math.abs(r.supplyChange) >= 0.3) notes.push(`<span class="muted small" title="Quantity listed on the last 3 scan days vs. earlier">supply ${pctText(r.supplyChange)}</span>`);
+      return presenceBar(r.presence) + (notes.length ? `<div>${notes.join(' ')}</div>` : '');
+    },
+  };
   const TABS = [
     { id: 'overview', label: 'Overview' },
     {
       id: 'craft', label: 'Crafting profit', source: 'crafting', needsScout: true,
-      explain: 'Every recipe your characters know, priced against the auction house. <b>Cost</b> uses the cheapest of vendor, AH or crafting the reagent yourself. <b>Sell</b> follows your sell-price setting. Profit is after the AH cut; deposits are not included. <b>Listed</b> is how many scan days the item was on the AH: low means slow or illiquid sales.',
+      explain: 'Every recipe your characters know, priced against the auction house. <b>Cost</b> uses the cheapest of vendor, AH or crafting the reagent yourself. <b>Sell</b> follows your sell-price setting. Profit is after the AH cut; deposits are not included. <b>Sold/day</b> counts auctions bought between two full auction lists (<code>/scout scan</code> at the AH, a few hours apart), with how many are listed now and how many days that would take to sell. <b>Listed</b> is how many scan days the item was on the AH, when it first appeared and how its supply changed.',
       filter: (r) => true,
       defaultSort: ['profit', -1],
       columns: [
@@ -154,8 +225,8 @@
         { key: 'unitSell', label: 'Sell (each)', num: true, fmt: (r) => money(r.unitSell) + (r.made !== 1 ? `<div class="muted small">× ${r.made}</div>` : '') },
         { key: 'profit', label: 'Profit', num: true, fmt: (r) => r.profit != null ? money(r.profit, { signed: true }) : r.vendorProfit != null && r.unitSell == null ? `<span class="muted small">vendor ${money(r.vendorProfit, { signed: true })}</span>` : '<span class="muted">-</span>' },
         { key: 'margin', label: 'Margin', num: true, fmt: (r) => pct(r.margin, true) },
-        { key: 'presence', label: 'Listed', num: true, fmt: (r) => presenceBar(r.presence) },
-        { key: 'avgAvail', label: 'Usual supply', num: true, fmt: (r) => qty(r.avgAvail) },
+        soldCol,
+        listedCol,
         { key: 'trend', label: 'Trend', num: true, fmt: (r) => pct(r.trend, true) },
       ],
     },
@@ -251,13 +322,14 @@
         { key: 'high', label: 'High', num: true, fmt: (r) => money(r.high) },
         { key: 'presence', label: 'Listed', num: true, fmt: (r) => presenceBar(r.presence) },
         { key: 'avgAvail', label: 'Usual supply', num: true, fmt: (r) => qty(r.avgAvail) },
+        soldCol,
         { key: 'trend', label: 'Trend', num: true, fmt: (r) => pct(r.trend, true) },
       ],
     },
   ];
 
   A.allItems = (model) => [...model.stats.values()].map((st) => ({
-    ...st, id: st.itemId, name: A.displayName(model, st),
+    ...st, ...(st.kind === 'item' ? A.marketFacts(model, st.itemId, st) : {}), id: st.itemId, name: A.displayName(model, st),
     quality: st.itemId != null && model.info(st.itemId) ? model.info(st.itemId).quality : null,
   }));
 
@@ -268,7 +340,7 @@
     const has = !!state.model;
     $('welcome').hidden = has;
     $('app').hidden = !has;
-    $('clearBtn').hidden = !state.auc || state.isDemo;
+    $('clearBtn').hidden = !state.auc || state.isDemo || !!state.remote;
     $('realmWrap').hidden = !state.auc || state.auc.realms.length < 2;
     if (state.auc) {
       $('realm').innerHTML = state.auc.realms.map((r) => `<option value="${esc(r.key)}" ${r.key === state.realmKey ? 'selected' : ''}>${esc(r.name)}</option>`).join('');
@@ -278,6 +350,10 @@
     else {
       chips.push(state.auc ? `<span class="chip ok">${esc(state.files.auctionator.name)}</span>` : '<span class="chip missing">Auctionator.lua missing</span>');
       chips.push(state.scout ? `<span class="chip ok">${esc(state.files.scout.name)}</span>` : '<span class="chip missing">AuctionatorScout.lua missing</span>');
+    }
+    if (state.remote && !state.isDemo) {
+      const t = state.remote.meta && state.remote.meta.synced;
+      chips.push(`<span class="chip ok" title="Loaded from ${esc(state.remote.base)}">online data${t ? ' · uploaded ' + new Date(t * 1000).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : ''}</span>`);
     }
     if (has) chips.push(`<span class="chip">last scan ${dateOf(state.model.latestDay)}</span>`);
     setStatus(chips.join(''));
@@ -371,14 +447,14 @@
 
   function renderOverview() {
     const m = state.model;
-    const crafts = state.scout ? compute('crafting').filter((r) => r.profit > 0 && r.presence >= 0.3).sort((a, b) => b.profit - a.profit) : [];
+    const crafts = state.scout ? compute('crafting').filter((r) => r.profit > 0 && r.presence >= 0.3 && r.soldPerDay !== 0).sort((a, b) => b.profit - a.profit) : [];
     const flips = compute('flips').slice().sort((a, b) => b.profit - a.profit);
     const vflips = state.scout ? compute('vendorFlips').slice().sort((a, b) => b.profit - a.profit) : [];
     const scarce = compute('scarcity').slice().sort((a, b) => b.market - a.market);
     const rising = compute('trends').filter((r) => r.trend > 0).sort((a, b) => b.trend - a.trend);
 
     const kpi = (v, l) => `<div class="kpi"><div class="v">${v}</div><div class="l">${l}</div></div>`;
-    const list = (rows, fmt) => rows.length ? `<ol>${rows.slice(0, 6).map((r) => `<li data-item="${r.id ?? ''}"><span class="name">${itemName(r.name, r.quality)}</span> ${fmt(r)}</li>`).join('')}</ol>` : '<div class="muted small">Nothing right now.</div>';
+    const list = (rows, fmt) => rows.length ? `<ol>${rows.slice(0, 6).map((r) => `<li data-item="${r.id ?? ''}"><span class="name">${itemName(r.name, r.quality, r.id)}</span> ${fmt(r)}</li>`).join('')}</ol>` : '<div class="muted small">Nothing right now.</div>';
     const card = (title, sub, body, tab) => `<div class="card"><h3>${title}</h3><div class="sub">${sub}</div>${body}<div class="link"><a href="#" data-goto="${tab}">See all →</a></div></div>`;
 
     $('view').innerHTML = `
@@ -387,9 +463,10 @@
         ${kpi(m.scan.full.length, 'full-scan days on record')}
         ${kpi(dateOf(m.latestDay), 'latest scan')}
         ${kpi(state.scout ? m.recipes.length.toLocaleString() : '-', 'recipes known')}
+        ${kpi(m.salesSummary && m.salesSummary.watched ? Math.round(m.salesSummary.watched / 3600) + ' h' : '-', m.salesSummary && m.salesSummary.watched ? 'of sales watched' : 'sales: <code>/scout scan</code> twice')}
       </div>
       <div class="cards">
-        ${state.scout ? card('Most profitable crafts', 'after AH cut, sold on at least 30% of scan days', list(crafts, (r) => `<span class="muted small">${esc(r.prof)}</span> ${money(r.profit, { signed: true, short: true })}`), 'craft') : ''}
+        ${state.scout ? card('Most profitable crafts', 'after AH cut, listed on at least 30% of scan days' + (m.salesSummary && m.salesSummary.watched ? ', some sales seen' : ''), list(crafts, (r) => `<span class="muted small">${esc(r.prof)}${r.soldPerDay != null ? ' · ' + rate(r.soldPerDay) + '/day' : ''}</span> ${money(r.profit, { signed: true, short: true })}`), 'craft') : ''}
         ${card('Flips', 'cheapest listing far below its usual price', list(flips, (r) => `${money(r.current, { short: true })} <span class="muted small">→</span> ${money(r.market, { short: true })}`), 'flips')}
         ${state.scout ? card('Vendor flips', 'buy on the AH, sell to a merchant', list(vflips, (r) => money(r.profit, { signed: true })), 'vendor') : ''}
         ${card('Post now', 'normally listed, little or no supply at last scan', list(scarce, (r) => `<span class="tag warn">${r.status}</span>${r.craftable ? '<span class="tag good">craftable</span>' : ''} ${money(r.market, { short: true })}`), 'scarce')}
@@ -412,8 +489,8 @@
     const vendorBuy = m.vendorBuy.get(id);
     const stat = (l, v) => `<div><div class="l">${l}</div><div class="v">${v}</div></div>`;
 
-    let html = `<h2>${itemName(m.name(id), info && info.quality)}</h2>
-      <div class="muted small">#${id}${info && info.subcls ? ' · ' + esc(info.subcls) : ''} · <a href="https://www.wowhead.com/classic/item=${id}" target="_blank" rel="noopener">Wowhead</a></div>`;
+    let html = `<h2>${itemName(m.name(id), info && info.quality, id)}</h2>
+      <div class="muted small">#${id}${info && info.subcls ? ' · ' + esc(info.subcls) : ''} · <a href="${wowheadUrl(id)}" target="_blank" rel="noopener">Wowhead</a></div>`;
     if (st) {
       html += `<div class="statgrid">
         ${stat('Now (last scan)', st.fresh ? money(st.current) : '<span class="muted">not listed</span>')}
@@ -427,12 +504,34 @@
     } else {
       html += '<p class="muted">No auction data for this item on this realm.</p>';
     }
+    const sales = m.sales ? m.sales(id) : null;
+    const lst = m.listing ? m.listing(id) : null;
+    if (sales || lst) {
+      html += '<h4>Sales and competition</h4><div class="statgrid">';
+      if (sales) {
+        html += stat('Sold per day', `${rate(sales.perDay)} <span class="muted small">(${sales.sold} auction${sales.sold === 1 ? '' : 's'} in ${Math.round(sales.hours)} h watched)</span>`)
+          + stat('Average sale price', sales.avgUnitPrice != null ? money(sales.avgUnitPrice) + ' <span class="muted small">each</span>' : '-')
+          + stat('Cancelled / maybe expired', `${sales.cancelled} / ${sales.ended}`)
+          + (sales.daysOfSupply != null ? stat('Current stock lasts', `${sales.daysOfSupply < 1 ? '< 1' : Math.round(sales.daysOfSupply)} day${sales.daysOfSupply >= 1.5 ? 's' : ''}`) : '');
+      } else {
+        html += stat('Sold per day', '<span class="muted">needs two auction lists (<code>/scout scan</code>)</span>');
+      }
+      if (lst) {
+        html += stat('Listed now', `${qty(lst.units)} in ${lst.auctions} auction${lst.auctions === 1 ? '' : 's'}${lst.mine ? ` <span class="muted small">(${qty(lst.mine)} of them yours)</span>` : ''}`)
+          + stat('Sellers', String(lst.sellers));
+      }
+      html += '</div>';
+      if (lst && lst.list.length) {
+        html += `<div class="muted small">Cheapest auctions in the list of ${new Date(lst.scanned * 1000).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}</div>
+          <table class="mini"><tbody>${lst.list.slice(0, 10).map((a) => `<tr><td class="num">${a.count}×</td><td class="num">${a.unit != null ? money(a.unit) : '<span class="muted">bid only</span>'}</td><td>${a.mine ? '<b>you</b>' : esc(a.owner || '?')}</td><td class="muted">${BAND_TEXT[a.band] || ''}</td></tr>`).join('')}</tbody></table>`;
+      }
+    }
     if (makes.length) {
       html += '<h4>How to make it</h4>';
       for (const r of makes) {
         const c = engine.recipeCost(r, 0);
         html += `<div class="small" style="margin:6px 0"><b>${esc(r.name)}</b> <span class="muted">${esc(r.prof)} · ${esc(r.char)}${r.min !== 1 || r.max !== 1 ? ' · makes ' + r.min + (r.max !== r.min ? '-' + r.max : '') : ''}</span></div>
-          <table class="mini"><tbody>${c.lines.map((l) => `<tr><td>${l.count}×</td><td>${itemName(l.name || m.name(l.id), m.info(l.id) && m.info(l.id).quality)}</td><td class="muted">${l.source === 'craft' ? 'craft: ' + esc(l.via) : l.source || 'no price'}</td><td class="num">${money(l.unit)}</td><td class="num">${money(l.total)}</td></tr>`).join('')}
+          <table class="mini"><tbody>${c.lines.map((l) => `<tr><td>${l.count}×</td><td>${itemName(l.name || m.name(l.id), m.info(l.id) && m.info(l.id).quality, l.id)}</td><td class="muted">${l.source === 'craft' ? 'craft: ' + esc(l.via) : l.source || 'no price'}</td><td class="num">${money(l.unit)}</td><td class="num">${money(l.total)}</td></tr>`).join('')}
           <tr><td></td><td><b>Total</b></td><td></td><td></td><td class="num"><b>${c.complete ? money(c.total) : 'incomplete'}</b></td></tr></tbody></table>`;
       }
     }
@@ -507,6 +606,8 @@
       renderView();
     });
     $('view').onclick = (e) => {
+      // In lists an item link opens the item panel; hovering it shows the Wowhead tooltip
+      if (e.target.closest('a.wh')) e.preventDefault();
       const th = e.target.closest('th[data-sort]');
       if (th) {
         const t = TABS.find((x) => x.id === state.tab);
@@ -531,13 +632,25 @@
   }
 
   async function start() {
+    // Refresh Wowhead links whenever the list or the item panel is redrawn
+    const obs = new MutationObserver(refreshWowhead);
+    obs.observe($('view'), { childList: true });
+    obs.observe($('drawerBody'), { childList: true });
     bind();
     renderShell();
     // URL hash shortcuts, e.g. index.html#demo&tab=craft&item=14046
     const hash = new URLSearchParams(location.hash.slice(1));
+    const base = remoteBase();
+    let online = false;
     if (hash.has('demo')) {
       loadDemo();
-    } else {
+    } else if (base) {
+      setStatus('<span class="chip">Loading your latest data…</span>');
+      try { await loadRemote(base); online = true; rebuild(); } catch (e) {
+        setStatus(`<span class="chip missing" title="${esc(e.message)}">Couldn't load online data: ${esc(e.message)}</span>`);
+      }
+    }
+    if (!hash.has('demo') && !online) {
       const timeout = new Promise((res) => setTimeout(() => res({}), 2000));
       const saved = await Promise.race([loadSaved(), timeout]);
       let any = false;

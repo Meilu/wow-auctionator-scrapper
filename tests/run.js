@@ -119,6 +119,22 @@ test('serialized (inactive) realm decodes', () => {
   assert.ok(auc.realms[0].serialized);
   assert.strictEqual(WAS.realmEntries(auc.realms[0]).size, 30);
 });
+test('chunked realm (serialized = true, as saved by WoW Forever) decodes', () => {
+  // Newer Auctionator: { serialized = true, [0] = CBOR null, [1..n] = CBOR maps of itemKey -> entry }
+  const realm = demo.auctionator.AUCTIONATOR_PRICE_DATABASE['Demo Realm Alliance'];
+  const keys = Object.keys(realm);
+  const chunk = (ks) => WAS.cbor.encode(Object.fromEntries(ks.map((k) => [k, WAS.cbor.decode(realm[k])])));
+  const g = WAS.parseSavedVariables(luaFile({
+    AUCTIONATOR_PRICE_DATABASE: { __dbversion: 8, 'RPPvP Horde': {
+      '0': '\xf6', '1': chunk(keys.slice(0, 12)), '2': chunk(keys.slice(12)), serialized: true,
+    } },
+  }, 'raw'));
+  const entries = WAS.realmEntries(WAS.loadAuctionator(g).realms[0]);
+  assert.strictEqual(entries.size, keys.length);
+  assert.ok(!entries.has('serialized') && !entries.has('0'));
+  const first = WAS.cbor.decode(realm[keys[0]]);
+  assert.strictEqual(entries.get(keys[0]).m, Number(first.m));
+});
 test('pending entries and plain-table entries are accepted', () => {
   const g = {
     AUCTIONATOR_PRICE_DATABASE: { __dbversion: 8, R: {
@@ -183,6 +199,67 @@ test('skill-ups and enchant costs', () => {
   const sv = WAS.analysis.services(model, opts);
   assert.strictEqual(sv.length, 3);
   assert.ok(sv.every((r) => r.complete));
+});
+
+console.log('auction lists and sales');
+function marketFixture() {
+  const day = WAS.todayDay() - 1;
+  const t = Math.round(new Date(2020, 0, 1 + day).getTime() / 1000) + 12 * 3600;
+  const scout = {
+    AuctionatorScoutDB: {
+      version: 1, items: { 15872: { n: 'Arcanite Skeleton Key', q: 1, s: 0 } }, vendor: {},
+      chars: { 'Meiru-': { name: 'Meiru', realm: '', faction: 'Horde', auctionatorRealm: 'RPPvP Horde', professions: {} } },
+      market: { 'RPPvP Horde': {
+        listings: { scanned: t, count: 4, owners: { 1: 'Meiru', 2: 'Smith-RPPvP' },
+          items: { 15872: '1,251000,2,3;1,250000,1,3', 14047: '20,40000,2,3;20,41000,0,9' } },
+        sales: {
+          1: { t: t - 3600, dt: 3 * 3600, items: { 14047: '2,40,80000,0,1' } },
+          2: { t, dt: 3 * 3600, items: { 14047: '1,20,40000,1,0' } },
+          3: { t: t - 40 * 86400, dt: 3600, items: { 14047: '9,180,1,0,0' } }, // outside the window
+        },
+      } },
+    },
+  };
+  const realm = { 15872: WAS.cbor.encode({ m: 250000, h: { [day]: 250000 }, l: [], a: { [day]: 2 } }),
+    14047: WAS.cbor.encode({ m: 2000, h: { [day]: 2000 }, l: [], a: { [day]: 40 } }) };
+  const auc = WAS.loadAuctionator({ AUCTIONATOR_PRICE_DATABASE: { __dbversion: 8, 'RPPvP Horde': realm } });
+  const sc = WAS.loadScout(WAS.parseSavedVariables(luaFile(scout, 'raw')));
+  return { sc, model: WAS.buildModel(auc, sc, 'RPPvP Horde', { ...WAS.defaultOptions }) };
+}
+test('auction list and sales records are read from the addon file', () => {
+  const { sc } = marketFixture();
+  const mk = sc.market.get('RPPvP Horde');
+  assert.strictEqual(mk.listings.items.get(15872).length, 2);
+  assert.strictEqual(mk.listings.items.get(15872)[1].owner, 'Meiru');
+  assert.strictEqual(mk.listings.items.get(14047)[1].owner, null);
+  assert.strictEqual(mk.sales.length, 3);
+  assert.deepStrictEqual(mk.sales[0].items.get(14047), { sold: 2, units: 40, value: 80000, cancelled: 0, ended: 1 });
+});
+test('sold per day uses only comparisons inside the window', () => {
+  const { model } = marketFixture();
+  const s = model.sales(14047);
+  assert.strictEqual(s.hours, 6);
+  assert.strictEqual(s.units, 60);
+  assert.ok(Math.abs(s.perDay - 240) < 1e-9);       // 60 units in 6 hours
+  assert.strictEqual(s.avgUnitPrice, 2000);
+  assert.ok(Math.abs(s.daysOfSupply - 40 / 240) < 1e-9);
+  const key = model.sales(15872);                      // listed, nothing bought
+  assert.strictEqual(key.perDay, 0);
+  assert.strictEqual(model.sales(99999), null);        // never on the AH: unknown
+  const lst = model.listing(15872);
+  assert.strictEqual(lst.sellers, 2);
+  assert.strictEqual(lst.mine, 1);
+  assert.strictEqual(lst.list[0].buyout, 250000);     // cheapest first
+});
+test('crafting rows carry sales, first-seen and supply facts', () => {
+  const m = WAS.buildModel(WAS.loadAuctionator(demo.auctionator), WAS.loadScout(demo.scout), 'Demo Realm Alliance', { ...WAS.defaultOptions });
+  const rows = WAS.analysis.crafting(m, { ...WAS.defaultOptions });
+  const bolt = rows.find((r) => r.id === 4339);
+  assert.strictEqual(bolt.soldPerDay, 0);
+  const bag = rows.find((r) => r.id === 14046);
+  assert.ok(bag.soldPerDay > 0 && bag.listedNow > 0 && bag.sellers > 0);
+  assert.ok(rows.every((r) => 'firstSeenDay' in r && 'supplyChange' in r));
+  assert.ok(m.stat(14046).firstSeenDay <= m.latestDay);
 });
 
 console.log('\n' + passed + ' passed' + (process.exitCode ? ', some FAILED' : ''));

@@ -93,10 +93,24 @@
     return { dbVersion, realms, vendor, posts, warnings };
   }
 
+  // Newer Auctionator versions save a realm in chunks to stay under Lua's string
+  // limits: { serialized = true, [0] = <CBOR null>, [1] = <CBOR map of itemKey -> entry>, [2] = ..., }
+  function unchunk(data) {
+    if (!data || typeof data !== 'object' || data.serialized !== true) return data;
+    const merged = {};
+    for (const k of Object.keys(data)) {
+      if (!/^\d+$/.test(k)) continue;
+      const chunk = typeof data[k] === 'string' ? WAS.cbor.decode(data[k]) : data[k];
+      if (chunk && typeof chunk === 'object') Object.assign(merged, chunk);
+    }
+    return merged;
+  }
+
   function realmEntries(realm) {
     if (realm._entries) return realm._entries;
     let data = realm.raw;
     if (typeof data === 'string') data = WAS.cbor.decode(data);
+    data = unchunk(data);
     const entries = new Map();
     let bad = 0;
     for (const key of Object.keys(data || {})) {
@@ -161,7 +175,62 @@
         }
       }
     }
-    return { items, vendor, chars, recipes, client: db.client || null };
+    return { items, vendor, chars, recipes, market: loadMarket(db.market), client: db.client || null };
+  }
+
+  // Full auction lists and the sales found between them (addon: /scout scan).
+  //   market[realmKey].listings = { scanned, count, owners = {names}, items = { [id] = "count,buyout,owner,band;..." } }
+  //   market[realmKey].sales    = { { t, dt, items = { [id] = "sold,units,value,cancelled,ended" } }, ... }
+  function loadMarket(raw) {
+    const market = new Map();
+    for (const rk of Object.keys(raw || {})) {
+      const mk = raw[rk] || {};
+      const out = { listings: null, sales: [] };
+      const L = mk.listings;
+      if (L && L.items) {
+        const owners = WAS.toArray(L.owners).map((o) => WAS.text(o));
+        const items = new Map();
+        for (const id of Object.keys(L.items)) {
+          const list = [];
+          for (const part of WAS.text(L.items[id]).split(';')) {
+            const [count, buyout, owner, band] = part.split(',').map(Number);
+            if (!Number.isFinite(count) || !Number.isFinite(buyout)) continue;
+            list.push({ count, buyout, owner: owner > 0 ? owners[owner - 1] || null : null, band });
+          }
+          items.set(Number(id), list);
+        }
+        out.listings = { scanned: Number(L.scanned) || 0, count: Number(L.count) || 0, sellers: owners.length, items };
+      }
+      for (const r of WAS.toArray(mk.sales)) {
+        const items = new Map();
+        for (const id of Object.keys(r.items || {})) {
+          const [sold, units, value, cancelled, ended] = WAS.text(r.items[id]).split(',').map(Number);
+          items.set(Number(id), { sold, units, value, cancelled, ended });
+        }
+        out.sales.push({ t: Number(r.t) || 0, dt: Number(r.dt) || 0, items });
+      }
+      market.set(WAS.text(rk), out);
+    }
+    return market;
+  }
+
+  // Sales per item over the comparisons inside the history window.
+  function summarizeSales(market, windowStart) {
+    const since = new Date(2020, 0, 1 + windowStart).getTime() / 1000;
+    const byItem = new Map();
+    let watched = 0, pairs = 0;
+    for (const r of market.sales) {
+      if (r.t < since || !(r.dt > 0)) continue;
+      watched += r.dt;
+      pairs++;
+      for (const [id, x] of r.items) {
+        const a = byItem.get(id) || { sold: 0, units: 0, value: 0, cancelled: 0, ended: 0 };
+        a.sold += x.sold || 0; a.units += x.units || 0; a.value += x.value || 0;
+        a.cancelled += x.cancelled || 0; a.ended += x.ended || 0;
+        byItem.set(id, a);
+      }
+    }
+    return { byItem, watched, pairs };
   }
 
   // ---- Stats --------------------------------------------------------------
@@ -196,6 +265,10 @@
     const mu = mean(lows);
     let sd = null;
     if (lows.length > 1) sd = Math.sqrt(lows.reduce((a, v) => a + (v - mu) * (v - mu), 0) / (lows.length - 1));
+    // Supply: quantity on the last 3 full-scan days it was listed vs. the earlier ones
+    const listedFull = fullInWindow.filter((d) => present.has(d)).map((d) => win.find((x) => x.day === d).avail).filter((v) => v != null);
+    const qRecent = listedFull.slice(-3), qOlder = listedFull.slice(0, -3);
+    const supplyChange = qRecent.length && qOlder.length >= 2 && mean(qOlder) > 0 ? mean(qRecent) / mean(qOlder) - 1 : null;
     const recent = win.filter((d) => d.day > ctx.latestDay - 3).map((d) => d.low);
     const older = win.filter((d) => d.day <= ctx.latestDay - 3).map((d) => d.low);
     const trend = recent.length && older.length ? median(recent) / median(older) - 1 : null;
@@ -217,6 +290,8 @@
       lastAvail: fresh ? last.avail : 0,
       volatility: mu && sd != null ? sd / mu : null,
       trend,
+      firstSeenDay: e.days.length ? e.days[0].day : null,
+      supplyChange,
     };
   }
 
@@ -245,8 +320,54 @@
       recipes = recipes.filter((r) => keys.has(r.charKey));
     }
 
+    // Auction lists and sales from the addon, for this realm
+    let market = null;
+    if (scout && scout.market && scout.market.size) {
+      market = scout.market.get(realmName) || (scout.market.size === 1 ? [...scout.market.values()][0] : null);
+    }
+    const salesSum = market ? summarizeSales(market, windowStart) : { byItem: new Map(), watched: 0, pairs: 0 };
+    const ownNames = new Set(scout ? scout.chars.map((c) => c.name.toLowerCase()) : []);
+    const listingCache = new Map();
+
+    function listing(id) {
+      if (!market || !market.listings) return null;
+      id = Number(id);
+      if (listingCache.has(id)) return listingCache.get(id);
+      const list = (market.listings.items.get(id) || []).map((a) => ({
+        ...a, unit: a.buyout > 0 ? a.buyout / a.count : null,
+        mine: !!a.owner && ownNames.has(a.owner.split('-')[0].toLowerCase()),
+      }));
+      list.sort((a, b) => (a.unit ?? Infinity) - (b.unit ?? Infinity));
+      const res = {
+        auctions: list.length, units: list.reduce((n, a) => n + a.count, 0),
+        sellers: new Set(list.map((a) => a.owner).filter(Boolean)).size,
+        mine: list.filter((a) => a.mine).reduce((n, a) => n + a.count, 0),
+        list, scanned: market.listings.scanned,
+      };
+      listingCache.set(id, res);
+      return res;
+    }
+
+    // Estimated sales: units bought per day while we were watching. null = unknown
+    function sales(id) {
+      if (!salesSum.watched) return null;
+      id = Number(id);
+      const a = salesSum.byItem.get(id);
+      const lst = listing(id);
+      if (!a && !(lst && lst.auctions)) return null; // not on the AH while watched: can't tell
+      const x = a || { sold: 0, units: 0, value: 0, cancelled: 0, ended: 0 };
+      const perDay = x.units * 86400 / salesSum.watched;
+      return {
+        ...x, perDay, auctionsPerDay: x.sold * 86400 / salesSum.watched,
+        avgUnitPrice: x.units ? x.value / x.units : null,
+        hours: salesSum.watched / 3600, pairs: salesSum.pairs,
+        daysOfSupply: lst && perDay > 0 ? lst.units / perDay : null,
+      };
+    }
+
     return {
       realm, realmName, entries, stats, scan, latestDay, windowStart, ctx,
+      market, salesSummary: salesSum, listing, sales,
       vendorBuy, items, recipes, posts: auc.posts, scout, auc,
       warnings: [...auc.warnings, ...(realm._bad ? [realm._bad + ' price entries could not be decoded and were skipped.'] : [])],
       stat(id) { return stats.get(String(id)) || null; },

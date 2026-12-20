@@ -52,6 +52,41 @@
   const R = (name, d, out, min, max, reagents) => ({ name, d, out, min, max, reagents: Object.fromEntries(reagents.map((x, i) => [String(i + 1), { id: x[0], n: x[1], name: x[2] }])) });
   const arr = (list) => Object.fromEntries(list.map((x, i) => [String(i + 1), x]));
 
+  // Auction lists and sales as the addon saves them after /scout scan.
+  const SLOW = new Set([4339]); // Bolt of Mageweave: listed, but nothing sells
+  function demoMarket(rand, latest) {
+    const now = Math.round(new Date(2020, 0, 1 + latest).getTime() / 1000) + 20 * 3600;
+    const sellers = ['Goldmonger', 'Tradeswoman', 'Undercutter', 'Bankalt', 'Demotailor', 'Farmer'];
+    const stackOf = (qty) => (qty >= 100 ? 20 : qty >= 40 ? 5 : 1);
+    const items = {};
+    let count = 0;
+    for (const [id, , , , price, qty] of ITEMS) {
+      const stack = stackOf(qty);
+      const n = Math.max(1, Math.round(qty / stack / 3));
+      const parts = [];
+      for (let k = 0; k < n; k++) {
+        const unit = Math.round(price * (0.95 + rand() * 0.3));
+        parts.push(`${stack},${unit * stack},${1 + Math.floor(rand() * sellers.length)},${rand() < 0.8 ? 3 : 2}`);
+      }
+      items[id] = parts.join(';');
+      count += n;
+    }
+    const sales = [];
+    const dt = 2 * 3600;
+    for (let p = 0; p < 6; p++) {
+      const its = {};
+      for (const [id, , , , price, qty] of ITEMS) {
+        const stack = stackOf(qty);
+        const perDay = SLOW.has(id) ? 0 : qty * 0.5;
+        const sold = Math.floor(perDay * dt / 86400 / stack + rand());
+        const cancelled = rand() < 0.15 ? 1 : 0;
+        if (sold + cancelled) its[id] = `${sold},${sold * stack},${Math.round(sold * stack * price)},${cancelled},0`;
+      }
+      sales.push({ t: now - (5 - p) * dt, dt, items: its });
+    }
+    return { 'Demo Realm Alliance': { listings: { scanned: now, count, owners: arr(sellers), items }, sales: arr(sales) } };
+  }
+
   function build() {
     const rand = rng(42);
     const SCAN_DAYS = 21;
@@ -119,7 +154,7 @@
       },
       scout: {
         AuctionatorScoutDB: {
-          version: 1, items, vendor: VENDOR,
+          version: 1, items, vendor: VENDOR, market: demoMarket(rand, latest),
           chars: {
             'Demotailor-Demo Realm': { name: 'Demotailor', realm: 'Demo Realm', faction: 'Alliance', auctionatorRealm: 'Demo Realm Alliance',
               professions: { Tailoring: { rank: 280, max: 300, recipes: tailoring }, Enchanting: { rank: 230, max: 300, recipes: enchanting, craftApi: true } } },
