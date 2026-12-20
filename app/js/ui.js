@@ -391,7 +391,8 @@
       if (t) {
         const stale = Date.now() - t > 24 * 3600 * 1000;
         const exact = new Date(t).toLocaleString(undefined, { weekday: 'short', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
-        chips.push(`<span class="chip ${stale ? 'missing' : 'ok'}" title="Data saved by WoW: ${exact}${stale ? '. Over a day old: log in, scan and /reload' : ''}">updated ${ago(t)}</span>`);
+        const up = state.remote && state.remote.meta && state.remote.meta.synced ? ` · uploaded ${ago(state.remote.meta.synced * 1000)}` : '';
+        chips.push(`<span class="chip ${stale ? 'missing' : 'ok'}" title="When WoW saved this data (your last /reload or logout): ${exact}${stale ? '. Over a day old: log in, scan and /reload' : ''}">saved in WoW ${ago(t)}${up}</span>`);
       }
     }
     if (has) chips.push(`<span class="chip" title="Newest Auctionator scan in the data">scanned ${shortDate(state.model.latestDay)}</span>`);
@@ -579,7 +580,7 @@
         ${kpi(m.scan.full.length, 'full-scan days on record')}
         ${kpi(dateOf(m.latestDay), 'latest scan')}
         ${kpi(state.scout ? m.recipes.length.toLocaleString() : '-', 'recipes known')}
-        ${kpi(m.salesSummary && m.salesSummary.watched ? Math.round(m.salesSummary.watched / 3600) + ' h' : '-', m.salesSummary && m.salesSummary.watched ? 'of sales watched' : 'sales: <code>/scout scan</code> twice')}
+        ${kpi(m.salesSummary && m.salesSummary.watched ? (m.salesSummary.watched < 3600 ? Math.round(m.salesSummary.watched / 60) + ' min' : Math.round(m.salesSummary.watched / 3600) + ' h') : '-', m.salesSummary && m.salesSummary.watched ? 'of sales watched' : 'sales: <code>/scout scan</code> twice')}
       </div>
       <div class="cards">
         ${state.scout ? card('Most profitable crafts', 'after AH cut, listed on at least 30% of scan days' + (m.salesSummary && m.salesSummary.watched ? ', some sales seen' : ''), list(crafts, (r) => `<span class="muted small">${esc(r.prof)}${r.soldPerDay != null ? ' · ' + rate(r.soldPerDay) + '/day' : ''}</span> ${money(r.profit, { signed: true, short: true })}`), 'craft') : ''}
@@ -759,7 +760,22 @@
       state.search = e.target.value;
       renderView();
     });
-    $('view').onclick = (e) => {
+    $('view').onclick = viewClick;
+    // Phones: a tap on an item name in a list only opens the item panel. Wowhead never sees it,
+    // otherwise its popup opens behind the panel and dims the screen. (Its tooltip still works
+    // on the name inside the panel.) Capture phase on window runs before any Wowhead listener.
+    const touch = () => window.matchMedia('(hover: none)').matches;
+    for (const type of ['touchstart', 'touchend', 'pointerover', 'pointerenter', 'pointerdown', 'pointerup', 'mouseover', 'mouseout', 'mousemove', 'mousedown', 'mouseup', 'click']) {
+      window.addEventListener(type, (e) => {
+        if (!touch() || !e.target.closest || !e.target.closest('#view a.wh')) return;
+        e.stopPropagation();
+        if (type === 'click') { e.preventDefault(); viewClick(e); }
+      }, true);
+    }
+  }
+
+  function viewClick(e) {
+    {
       // In lists an item link opens the item panel; hovering it shows the Wowhead tooltip
       if (e.target.closest('a.wh')) e.preventDefault();
       const th = e.target.closest('th[data-sort]');
@@ -782,7 +798,7 @@
         if (id != null) openItem(id);
         else if (r.lines) openItem(r.lines[0] && r.lines[0].id);
       }
-    };
+    }
   }
 
   async function start() {
