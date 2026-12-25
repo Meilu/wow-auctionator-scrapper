@@ -413,6 +413,24 @@ end
 -- (0 = under 30 min, 1 = 30 min-2 h, 2 = 2-12 h, 3 = 12-48 h).
 local BAND_MIN_SECONDS = { [0] = 0, [1] = 30 * 60, [2] = 2 * 3600, [3] = 12 * 3600 }
 local SALES_KEEP_DAYS, SALES_KEEP_MAX = 30, 200
+-- A vanished auction priced above this multiple of the item's usual unit price
+-- almost certainly expired or was cancelled, it was not bought.
+local OUTLIER_FACTOR = 3
+
+-- Median unit price over all auctions of both scans, each auction counted once
+-- (so one big overpriced stack can't become the "usual" price)
+local function MedianUnitPrice(lists)
+  local prices = {}
+  for _, list in ipairs(lists) do
+    for _, a in ipairs(list) do
+      if a.buyout > 0 and a.count > 0 then prices[#prices + 1] = a.buyout / a.count end
+    end
+  end
+  if #prices == 0 then return nil end
+  table.sort(prices)
+  return prices[math.floor((#prices + 1) / 2)]
+end
+
 local READ_BATCH = 4000
 
 local listingFrame = CreateFrame("Frame")
@@ -462,8 +480,10 @@ local function CompareSnapshots(prev, cur)
       if not b then b = { before = {}, after = {} }; buckets[key] = b end
       return b
     end
-    for _, a in ipairs(ParseListings(prev, id)) do table.insert(bucket(a).before, a) end
-    for _, a in ipairs(ParseListings(cur, id)) do table.insert(bucket(a).after, a) end
+    local before, after = ParseListings(prev, id), ParseListings(cur, id)
+    for _, a in ipairs(before) do table.insert(bucket(a).before, a) end
+    for _, a in ipairs(after) do table.insert(bucket(a).after, a) end
+    local usual = MedianUnitPrice({ before, after })
 
     -- Match auctions still listed: same seller first, then any (seller unknown)
     local gone, newByOwner = {}, {}
@@ -496,6 +516,8 @@ local function CompareSnapshots(prev, cur)
         local minLeft = BAND_MIN_SECONDS[a.band]
         if not minLeft or dt >= minLeft then
           ended = ended + 1
+        elseif usual and a.buyout / a.count > usual * OUTLIER_FACTOR then
+          ended = ended + 1 -- far overpriced: expired or cancelled, not bought
         elseif a.owner and (newByOwner[a.owner] or 0) > 0 then
           newByOwner[a.owner] = newByOwner[a.owner] - 1
           cancelled = cancelled + 1

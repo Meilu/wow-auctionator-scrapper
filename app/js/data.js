@@ -215,7 +215,14 @@
   }
 
   // Sales per item over the comparisons inside the history window.
-  function summarizeSales(market, windowStart) {
+  // Auctions listed far above the item's usual price that disappear almost
+  // always expired or were cancelled; older addon versions counted them as
+  // sold. Sales records whose average price is more than this multiple of the
+  // usual price are treated as "ended" instead.
+  const OUTLIER_FACTOR = 3;
+  WAS.OUTLIER_FACTOR = OUTLIER_FACTOR;
+
+  function summarizeSales(market, windowStart, refPrice) {
     const since = new Date(2020, 0, 1 + windowStart).getTime() / 1000;
     const byItem = new Map();
     let watched = 0, pairs = 0;
@@ -224,7 +231,14 @@
       watched += r.dt;
       pairs++;
       for (const [id, x] of r.items) {
-        const a = byItem.get(id) || { sold: 0, units: 0, value: 0, cancelled: 0, ended: 0 };
+        const a = byItem.get(id) || { sold: 0, units: 0, value: 0, cancelled: 0, ended: 0, outliers: 0 };
+        const ref = refPrice ? refPrice(id) : null;
+        if (x.units && ref && x.value / x.units > ref * OUTLIER_FACTOR) {
+          a.ended += x.sold || 0; a.outliers += x.sold || 0;
+          a.cancelled += x.cancelled || 0; a.ended += x.ended || 0;
+          byItem.set(id, a);
+          continue;
+        }
         a.sold += x.sold || 0; a.units += x.units || 0; a.value += x.value || 0;
         a.cancelled += x.cancelled || 0; a.ended += x.ended || 0;
         byItem.set(id, a);
@@ -282,6 +296,7 @@
       lastKnown: e.m,
       lastSeenDay: last ? last.day : null,
       market: median(lows),
+      recentMarket: recent.length ? median(recent) : null, // median of the last 3 days' lows
       low: lows.length ? Math.min(...lows) : null,
       high: lows.length ? Math.max(...lows) : null,
       daysSeen: win.length,
@@ -325,7 +340,6 @@
     if (scout && scout.market && scout.market.size) {
       market = scout.market.get(realmName) || (scout.market.size === 1 ? [...scout.market.values()][0] : null);
     }
-    const salesSum = market ? summarizeSales(market, windowStart) : { byItem: new Map(), watched: 0, pairs: 0 };
     const ownNames = new Set(scout ? scout.chars.map((c) => c.name.toLowerCase()) : []);
     const listingCache = new Map();
 
@@ -348,6 +362,25 @@
       return res;
     }
 
+    // Usual unit price of an item: the highest of its market medians, current
+    // cheapest price and the unit-weighted median of the current listing.
+    function refPrice(id) {
+      const st = stats.get(String(id));
+      const c = [];
+      if (st) for (const v of [st.market, st.recentMarket, st.current]) if (v > 0) c.push(v);
+      const lst = listing(id);
+      if (lst && lst.units) {
+        let n = 0;
+        for (const a of lst.list) {
+          if (a.unit == null) continue;
+          n += a.count;
+          if (n >= lst.units / 2) { c.push(a.unit); break; }
+        }
+      }
+      return c.length ? Math.max(...c) : null;
+    }
+    const salesSum = market ? summarizeSales(market, windowStart, refPrice) : { byItem: new Map(), watched: 0, pairs: 0 };
+
     // Sales per comparison for one item, for the price chart: [{ t, day, units, avg }]
     function salesHistory(id) {
       if (!market) return [];
@@ -356,6 +389,8 @@
       for (const r of market.sales) {
         const x = r.items.get(id);
         if (!x || !x.units) continue;
+        const ref = refPrice(id);
+        if (ref && x.value / x.units > ref * OUTLIER_FACTOR) continue;
         const d = new Date(r.t * 1000);
         const day = Math.round((new Date(d.getFullYear(), d.getMonth(), d.getDate()) - new Date(2020, 0, 1)) / 86400000);
         out.push({ t: r.t, day, units: x.units, avg: x.value / x.units });
@@ -382,7 +417,7 @@
 
     return {
       realm, realmName, entries, stats, scan, latestDay, windowStart, ctx,
-      market, salesSummary: salesSum, listing, sales, salesHistory,
+      market, salesSummary: salesSum, listing, sales, salesHistory, refPrice,
       vendorBuy, items, recipes, posts: auc.posts, scout, auc,
       warnings: [...auc.warnings, ...(realm._bad ? [realm._bad + ' price entries could not be decoded and were skipped.'] : [])],
       stat(id) { return stats.get(String(id)) || null; },

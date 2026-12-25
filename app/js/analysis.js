@@ -11,6 +11,7 @@
     recipesFrom: 'all',    // 'all' characters | 'realm' only characters on the selected realm
     minPresence: 0.5,      // flips: item must be listed on at least this share of scan days
     flipDiscount: 0.3,     // flips: listing at least this much under market
+    minSoldPerDay: 0.3,    // flips: units sold per day (when the addon watched the AH)
     minValue: 2000,        // ignore items worth less than this (20s)
   };
 
@@ -123,19 +124,58 @@
     return rows;
   }
 
+  // Buy listings well below what the item actually sells for, repost at that price.
+  // The sell target is the lowest of the window median, the last 3 days' median
+  // and (when the addon watched the AH) the average price it really sold at, so a
+  // falling price or a few one-off expensive listings don't create fake deals.
   function flips(model, opts) {
     const rows = [];
+    const listingFresh = model.market && model.market.listings &&
+      dayOf(model.market.listings.scanned) >= model.latestDay;
     for (const st of model.stats.values()) {
       if (!st.fresh || st.current == null || st.market == null) continue;
       if (st.presence < opts.minPresence || st.daysSeen < 3) continue;
       if (st.market < opts.minValue) continue;
-      const discount = 1 - st.current / st.market;
+      if (st.trend != null && st.trend < -0.15) continue; // falling: cheap is the new normal
+
+      let target = Math.min(st.market, st.recentMarket ?? st.market);
+      const sales = model.sales ? model.sales(st.itemId) : null;
+      if (sales) {
+        if (!(sales.perDay >= opts.minSoldPerDay)) continue; // doesn't actually sell
+        if (sales.avgUnitPrice) target = Math.min(target, sales.avgUnitPrice);
+      }
+      const discount = 1 - st.current / target;
       if (discount < opts.flipDiscount) continue;
-      const profit = st.market * (1 - opts.cut) - st.current;
+      const profit = target * (1 - opts.cut) - st.current;
       if (profit <= 0) continue;
-      rows.push({ ...st, id: st.itemId, name: displayName(model, st), quality: q(model, st), discount, profit, roi: profit / st.current });
+
+      // With a full auction list: how many units are cheap enough, capped at ~3 days of sales
+      let buyUnits = null, buyCost = null, totalProfit = null;
+      const lst = listingFresh && model.listing ? model.listing(st.itemId) : null;
+      if (lst && lst.list.length) {
+        const limit = target * (1 - opts.flipDiscount);
+        const cap = sales && sales.perDay > 0 ? Math.max(1, Math.round(sales.perDay * 3)) : Infinity;
+        buyUnits = 0; buyCost = 0; totalProfit = 0;
+        for (const a of lst.list) {
+          if (a.unit == null || a.unit > limit || buyUnits >= cap) break;
+          if (a.mine) continue;
+          buyUnits += a.count; buyCost += a.buyout;
+          totalProfit += (target * (1 - opts.cut) - a.unit) * a.count;
+        }
+        if (!buyUnits) continue; // the cheap listing is gone by now
+      }
+      rows.push({
+        ...st, id: st.itemId, name: displayName(model, st), quality: q(model, st),
+        target, discount, profit, roi: profit / st.current,
+        soldPerDay: sales ? sales.perDay : null, buyUnits, buyCost, totalProfit,
+      });
     }
     return rows;
+  }
+
+  function dayOf(unixSeconds) {
+    const d = new Date(unixSeconds * 1000);
+    return Math.round((new Date(d.getFullYear(), d.getMonth(), d.getDate()) - new Date(2020, 0, 1)) / 86400000);
   }
 
   function vendorFlips(model) {

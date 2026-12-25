@@ -61,8 +61,11 @@
     if (h < 48) return h + ' h ago';
     return Math.round(h / 24) + ' days ago';
   }
-  const pct = (v, signed) => v == null || !Number.isFinite(v) ? '<span class="muted">-</span>'
-    : `<span class="${signed ? (v < 0 ? 'neg' : 'pos') : ''}">${signed && v > 0 ? '+' : ''}${Math.round(v * 100)}%</span>`;
+  const pct = (v, signed) => {
+    if (v == null || !Number.isFinite(v)) return '<span class="muted">-</span>';
+    const r = Math.round(v * 100) || 0; // no red "-0%"
+    return `<span class="${signed && r ? (r < 0 ? 'neg' : 'pos') : ''}">${signed && r > 0 ? '+' : ''}${r}%</span>`;
+  };
   // A cost that can turn into a profit (negative cost)
   const costOrProfit = (c) => c != null && c < 0 ? `${money(-c, { signed: true })} <span class="muted small">profit</span>` : money(c);
   const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -263,18 +266,18 @@
     },
     {
       id: 'flips', label: 'Flips', source: 'flips',
-      explain: 'Items whose cheapest listing at the <b>last scan</b> is well below their usual price (median of daily lows). Buy and repost near market. Auctionator only records the cheapest listing, so check in-game how many are at that price before buying. Thin markets with few listing days are filtered out.',
-      defaultSort: ['profit', -1],
+      explain: 'Listings well below what the item <b>really sells for</b>: the lowest of its median price, its price over the last 3 days and (with <code>/scout scan</code> data) the average price it actually sold at. Items with falling prices or no sales are left out. With a fresh auction list, <b>Buy</b> shows how many units are cheap enough (at most about 3 days of sales) and the total profit after the AH cut.',
+      defaultSort: ['totalProfit', -1],
       columns: [
         nameCol,
         { key: 'current', label: 'Buy at', num: true, fmt: (r) => money(r.current) },
-        { key: 'market', label: 'Market', num: true, fmt: (r) => money(r.market) },
-        { key: 'discount', label: 'Under market', num: true, fmt: (r) => pct(r.discount) },
+        { key: 'target', label: 'Sells for', num: true, fmt: (r) => money(r.target) },
+        { key: 'discount', label: 'Under', num: true, fmt: (r) => pct(r.discount) },
         { key: 'profit', label: 'Profit each', num: true, fmt: (r) => money(r.profit, { signed: true }) },
-        { key: 'roi', label: 'ROI', num: true, fmt: (r) => pct(r.roi, true) },
-        { key: 'presence', label: 'Listed', num: true, fmt: (r) => presenceBar(r.presence) },
-        { key: 'trend', label: 'Trend', num: true, fmt: (r) => pct(r.trend, true) + (r.trend != null && r.trend < -0.15 ? ' <span class="tag warn" title="The price is dropping: the cheap listing may be the new normal">falling</span>' : '') },
-        { key: 'volatility', label: 'Volatility', num: true, fmt: (r) => pct(r.volatility) },
+        { key: 'buyUnits', label: 'Buy', num: true, fmt: (r) => r.buyUnits != null ? `${r.buyUnits.toLocaleString()}<div class="muted small">for ${moneyText(r.buyCost)}</div>` : '<span class="muted small">check in-game</span>' },
+        { key: 'totalProfit', label: 'Total profit', num: true, sort: (r) => r.totalProfit ?? r.profit, fmt: (r) => r.totalProfit != null ? money(r.totalProfit, { signed: true }) : '<span class="muted">-</span>' },
+        { key: 'soldPerDay', label: 'Sold / day', num: true, fmt: (r) => r.soldPerDay != null ? (Math.round(r.soldPerDay * 10) / 10).toLocaleString() : '<span class="muted">-</span>' },
+        { key: 'trend', label: 'Trend', num: true, fmt: (r) => pct(r.trend, true) },
       ],
     },
     {
@@ -447,6 +450,7 @@
     if (state.tab === 'flips') {
       parts.push(control('Under market %', num('flipDiscount', 0.01, 5, 5, 95)));
       parts.push(control('Min listed %', num('minPresence', 0.01, 5, 0, 100), 'Minimum share of scan days the item was listed'));
+      parts.push(control('Min sold / day', num('minSoldPerDay', 1, 0.1, 0, 1000), 'Only with /scout scan data: units the AH sells per day'));
     }
     if (state.scout && ['craft', 'skill', 'enchant', 'overview'].includes(state.tab)) {
       parts.push(control('', `<input type="checkbox" data-opt="craftReagents" ${o.craftReagents ? 'checked' : ''}> craft reagents when cheaper`));
@@ -534,7 +538,7 @@
   function renderOverview() {
     const m = state.model;
     const crafts = state.scout ? compute('crafting').filter((r) => r.profit > 0 && r.presence >= 0.3 && r.soldPerDay !== 0).sort((a, b) => b.profit - a.profit) : [];
-    const flips = compute('flips').slice().sort((a, b) => b.profit - a.profit);
+    const flips = compute('flips').slice().sort((a, b) => (b.totalProfit ?? b.profit) - (a.totalProfit ?? a.profit));
     const vflips = state.scout ? compute('vendorFlips').slice().sort((a, b) => b.profit - a.profit) : [];
     const scarce = compute('scarcity').slice().sort((a, b) => b.market - a.market);
     const rising = compute('trends').filter((r) => r.trend > 0).sort((a, b) => b.trend - a.trend);
@@ -584,7 +588,7 @@
       </div>
       <div class="cards">
         ${state.scout ? card('Most profitable crafts', 'after AH cut, listed on at least 30% of scan days' + (m.salesSummary && m.salesSummary.watched ? ', some sales seen' : ''), list(crafts, (r) => `<span class="muted small">${esc(r.prof)}${r.soldPerDay != null ? ' · ' + rate(r.soldPerDay) + '/day' : ''}</span> ${money(r.profit, { signed: true, short: true })}`), 'craft') : ''}
-        ${card('Flips', 'cheapest listing far below its usual price', list(flips, (r) => `${money(r.current, { short: true })} <span class="muted small">→</span> ${money(r.market, { short: true })}`), 'flips')}
+        ${card('Flips', 'listings far below what the item sells for', list(flips, (r) => `${money(r.current, { short: true })} <span class="muted small">→</span> ${money(r.target, { short: true })}`), 'flips')}
         ${state.scout ? card('Vendor flips', 'buy on the AH, sell to a merchant', list(vflips, (r) => money(r.profit, { signed: true })), 'vendor') : ''}
         ${card('Post now', 'normally listed, little or no supply at last scan', list(scarce, (r) => `<span class="tag warn">${r.status}</span>${r.craftable ? '<span class="tag good">craftable</span>' : ''} ${money(r.market, { short: true })}`), 'scarce')}
         ${card('Rising prices', 'last 3 days vs. the rest of the window', list(rising, (r) => pct(r.trend, true)), 'trends')}

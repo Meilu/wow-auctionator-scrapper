@@ -262,4 +262,32 @@ test('crafting rows carry sales, first-seen and supply facts', () => {
   assert.ok(m.stat(14046).firstSeenDay <= m.latestDay);
 });
 
+test('vanished overpriced auctions do not count as sales', () => {
+  const day = WAS.todayDay() - 1;
+  const t = Math.round(new Date(2020, 0, 1 + day).getTime() / 1000) + 12 * 3600;
+  const scout = { AuctionatorScoutDB: { version: 1, items: {}, vendor: {}, chars: {}, market: { 'RPPvP Horde': {
+    listings: { scanned: t, count: 1, owners: {}, items: { 5833: '10,200,0,3' } }, // 20c each
+    sales: {
+      1: { t: t - 7200, dt: 3600, items: { 5833: '1,26,1200000000,0,0' } }, // 26 @ 4615g: a troll listing
+      2: { t, dt: 3600, items: { 5833: '2,30,600,0,0' } },                  // 30 @ 20c: real
+    },
+  } } } };
+  const realm = { 5833: WAS.cbor.encode({ m: 200, h: { [day]: 200 }, l: [], a: { [day]: 10 } }) };
+  const auc = WAS.loadAuctionator({ AUCTIONATOR_PRICE_DATABASE: { __dbversion: 8, 'RPPvP Horde': realm } });
+  const m = WAS.buildModel(auc, WAS.loadScout(WAS.parseSavedVariables(luaFile(scout, 'raw'))), 'RPPvP Horde', { ...WAS.defaultOptions });
+  const s = m.sales(5833);
+  assert.strictEqual(s.units, 30);
+  assert.strictEqual(s.avgUnitPrice, 20);
+  assert.strictEqual(s.outliers, 1);
+  assert.strictEqual(m.salesHistory(5833).length, 1);
+});
+test('flips: falling prices are skipped, buy quantity comes from the auction list', () => {
+  const rows = WAS.analysis.flips(model, opts);
+  assert.ok(rows.every((r) => r.trend == null || r.trend >= -0.15));
+  assert.ok(!rows.some((r) => r.id === 10620), 'falling thorium ore is not a flip');
+  const rc = rows.find((r) => r.id === 14047);
+  assert.ok(rc.buyUnits > 0 && rc.totalProfit > 0);
+  assert.ok(rc.target <= rc.market);
+});
+
 console.log('\n' + passed + ' passed' + (process.exitCode ? ', some FAILED' : ''));

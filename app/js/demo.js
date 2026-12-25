@@ -60,10 +60,13 @@
     const stackOf = (qty) => (qty >= 100 ? 20 : qty >= 40 ? 5 : 1);
     const items = {};
     let count = 0;
-    for (const [id, , , , price, qty] of ITEMS) {
+    for (const [id, , , sell, price, qty, scenario] of ITEMS) {
       const stack = stackOf(qty);
       const n = Math.max(1, Math.round(qty / stack / 3));
       const parts = [];
+      // the cheap auctions Auctionator saw at the last scan (same prices as in build())
+      if (scenario === 'flip') parts.push(`${stack},${Math.round(price * 0.45) * stack},1,3`);
+      if (scenario === 'vendorflip') parts.push(`1,${Math.round(sell * 0.6)},4,3`);
       for (let k = 0; k < n; k++) {
         const unit = Math.round(price * (0.95 + rand() * 0.3));
         parts.push(`${stack},${unit * stack},${1 + Math.floor(rand() * sellers.length)},${rand() < 0.8 ? 3 : 2}`);

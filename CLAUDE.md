@@ -42,6 +42,15 @@ unknown, band = `Enum.AuctionHouseTimeLeftBand`, 9 = unknown) and compares it wi
 left = sold, unless the same seller has a new auction of that item (= cancelled/relisted); otherwise
 "ended" (could have expired). Kept 30 days / 200 records. App: `model.sales(id)`, `model.listing(id)`,
 `analysis.marketFacts`. Lua logic was tested in a mocked client with lupa, not in node tests.
+Outliers: a vanished auction priced > 3× the item's per-auction median (both scans) counts as "ended",
+not sold (addon, since Dec 25). Older records are aggregated, so the app drops whole item records whose
+average price is > 3× `model.refPrice(id)` (`WAS.OUTLIER_FACTOR`).
+
+## Flips
+Target = min(window median, last-3-days median, average real sale price). Skipped: falling trend
+(< -15%), fewer than `minSoldPerDay` sold (when sales data exists), and items whose cheap auctions are
+gone from a same-day auction list. With a fresh list: `buyUnits`/`buyCost`/`totalProfit` (capped at
+~3 days of sales).
 
 ## Online (GitHub Pages)
 Pages serves `main` from the root (`index.html` redirects to `app/`). On `*.github.io` the app fetches
@@ -54,6 +63,5 @@ the scheduled-task part only runs on Windows.
 ## Open items
 - Tested against real files (Dec 2026). `/scout scan` (listing capture) not yet tried in-game; AH cut on
   Forever unconfirmed (setting, default 5%).
-- Flips tab is noisy: one-off overpriced listings (recipes, patterns) inflate "market".
 - Ideas: undercut alerts / "buy below X" from the full list, recipe DB for "worth learning",
   sales tracking from mail.
